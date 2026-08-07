@@ -90,7 +90,7 @@
         onclick={loadDevices}
         disabled={fetchState === 'loading'}
       ><ArrowsClockwise size={14} aria-hidden="true" /> Refresh</button>
-      <button class="close-btn" onclick={handleClose} aria-label="Close"><X size={16} weight="bold" aria-hidden="true" /></button>
+      <button class="close-btn" onclick={onClose} aria-label="Close"><X size={16} weight="bold" aria-hidden="true" /></button>
     </div>
   </header>
 
