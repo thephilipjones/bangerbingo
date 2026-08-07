@@ -198,10 +198,12 @@ describe('RoundConfigOverlay (DOM)', () => {
 
   it('(iv) URL paste auto-selects the playlist and shows synthetic result', async () => {
     const VALID_ID = '37i9dQZF1DXcBWIGoYBM5M'
-    const tracks = Array.from({ length: 30 }, (_, i) => ({ id: `t${i}` }))
+    // Story 14-2 changed this endpoint to answer with playlist metadata rather
+    // than the track array; the synthetic row renders from that.
+    const meta = { name: 'Todays Top Hits', owner: 'Spotify', trackCount: 50 }
     vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {
       if (url.includes('/api/music/tracks/')) {
-        return Promise.resolve({ ok: true, status: 200, json: async () => tracks })
+        return Promise.resolve({ ok: true, status: 200, json: async () => meta })
       }
       return Promise.resolve({ ok: true, json: async () => [] })
     }))
@@ -218,7 +220,7 @@ describe('RoundConfigOverlay (DOM)', () => {
     await fireEvent.input(input, { target: { value: `https://open.spotify.com/playlist/${VALID_ID}` } })
 
     // Wait for synthetic result to appear
-    const result = await findByText('Pasted playlist')
+    const result = await findByText(meta.name)
     expect(result).toBeTruthy()
 
     // Start Round should now be enabled (playlist pre-selected)

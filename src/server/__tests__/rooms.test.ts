@@ -14,7 +14,7 @@ vi.stubEnv('SESSION_SECRET', 'test_session_secret')
 vi.stubEnv('PORT', '3000')
 vi.stubEnv('NODE_ENV', 'test')
 
-const { generateRoomCode, createRoomWithRetry, roomsRouter, runCasualModeSweep, replayAutoMarksToSocket } = await import('../rooms.ts')
+const { generateRoomCode, createRoomWithRetry, roomsRouter, runCasualModeSweep, replayAutoMarksToSocket, shouldAdoptSdkDevice } = await import('../rooms.ts')
 const { roomSockets } = await import('../ws.ts')
 const { signUserId } = await import('../auth.ts')
 
@@ -1796,6 +1796,39 @@ describe('POST /api/rooms/:code/round/end', () => {
 
 })
 
+// ── SDK device adoption rule ──────────────────────────────────────────────
+
+describe('shouldAdoptSdkDevice', () => {
+  it('adopts when nothing is routed yet', () => {
+    expect(shouldAdoptSdkDevice({}, 'sdk-1')).toBe(true)
+  })
+
+  it('adopts when the current routing was never an explicit host choice', () => {
+    expect(shouldAdoptSdkDevice({ activeDeviceId: 'sdk-old', browserSdkDeviceId: 'sdk-old' }, 'sdk-1')).toBe(true)
+  })
+
+  it('refuses when the host pinned a Connect device', () => {
+    expect(shouldAdoptSdkDevice(
+      { activeDeviceId: 'sonos', browserSdkDeviceId: 'sdk-old', deviceExplicit: true },
+      'sdk-1',
+    )).toBe(false)
+  })
+
+  it('adopts when the pinned device is the browser under a rotated id', () => {
+    expect(shouldAdoptSdkDevice(
+      { activeDeviceId: 'sdk-old', browserSdkDeviceId: 'sdk-old', deviceExplicit: true },
+      'sdk-new',
+    )).toBe(true)
+  })
+
+  it('adopts a re-announcement of the already-pinned id', () => {
+    expect(shouldAdoptSdkDevice(
+      { activeDeviceId: 'sdk-1', deviceExplicit: true },
+      'sdk-1',
+    )).toBe(true)
+  })
+})
+
 // ── POST /api/rooms/:code/sdk/device ─────────────────────────────────────
 
 describe('POST /api/rooms/:code/sdk/device', () => {
@@ -1834,6 +1867,59 @@ describe('POST /api/rooms/:code/sdk/device', () => {
     })
     expect(res.status).toBe(200)
     expect(roomState.activeDeviceId).toBe('new-device')
+  })
+
+  it('200 but does not adopt — host pinned a Connect device', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'sonos-living-room'
+    roomState.deviceExplicit = true
+
+    const app = makeApp()
+    const res = await app.request('/api/rooms/ABCD/sdk/device', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'browser-sdk-1' }),
+    })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ adopted: false, activeDeviceId: 'sonos-living-room' })
+    // Playback stays on the speaker, but the browser is still registered so a
+    // later "play in this browser" pick can match it.
+    expect(roomState.activeDeviceId).toBe('sonos-living-room')
+    expect(roomState.browserSdkDeviceId).toBe('browser-sdk-1')
+  })
+
+  it('200 and adopts — host explicitly picked the browser and its id rotated', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'browser-sdk-1'
+    roomState.browserSdkDeviceId = 'browser-sdk-1'
+    roomState.deviceExplicit = true
+
+    const app = makeApp()
+    const res = await app.request('/api/rooms/ABCD/sdk/device', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'browser-sdk-2' }),
+    })
+    expect(res.status).toBe(200)
+    expect(roomState.activeDeviceId).toBe('browser-sdk-2')
+    expect(roomState.browserSdkDeviceId).toBe('browser-sdk-2')
+  })
+
+  it('does not mark the selection explicit — SDK registration is not a host choice', async () => {
+    seedHost()
+    await seedRoom()
+
+    const app = makeApp()
+    await app.request('/api/rooms/ABCD/sdk/device', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'browser-sdk-1' }),
+    })
+    expect(roomSockets.get('ABCD')!.deviceExplicit).not.toBe(true)
   })
 
   it('403 — wrong host', async () => {
@@ -2001,13 +2087,35 @@ describe('POST /api/rooms/:code/player/device', () => {
     vi.restoreAllMocks()
   })
 
-  async function getPersistedState(code = 'ABCD'): Promise<{ activeDeviceId?: string } | null> {
+  async function getPersistedState(code = 'ABCD'): Promise<{ activeDeviceId?: string; deviceExplicit?: boolean; browserSdkDeviceId?: string } | null> {
     const { getAllActiveRooms } = await import('../db.ts')
     const rows = getAllActiveRooms()
     const row = rows.find(r => r.room_code === code)
     if (!row) return null
-    return JSON.parse(row.state_json) as { activeDeviceId?: string }
+    return JSON.parse(row.state_json) as { activeDeviceId?: string; deviceExplicit?: boolean; browserSdkDeviceId?: string }
   }
+
+  it('pins the pick so later SDK registration cannot take playback back', async () => {
+    seedHost()
+    await seedRoom()
+
+    const app = makeApp()
+    await app.request('/api/rooms/ABCD/player/device', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'sonos-living-room' }),
+    })
+    expect(roomSockets.get('ABCD')!.deviceExplicit).toBe(true)
+    expect((await getPersistedState())?.deviceExplicit).toBe(true)
+
+    const sdkRes = await app.request('/api/rooms/ABCD/sdk/device', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'browser-sdk-1' }),
+    })
+    expect(await sdkRes.json()).toMatchObject({ adopted: false })
+    expect(roomSockets.get('ABCD')!.activeDeviceId).toBe('sonos-living-room')
+  })
 
   it('200 — no active round: stores deviceId and persists room state', async () => {
     seedHost()
@@ -2274,15 +2382,19 @@ describe('POST /api/rooms/:code/player/device', () => {
   })
 })
 
-// ── Alias parity: /sdk/device ≡ /player/device (no active round) ───────────
+// ── /sdk/device vs /player/device (no active round) ───────────────────────
+//
+// The two routes still share one handler and one set of transfer mechanics, but
+// they are no longer interchangeable: only /player/device pins the choice. The
+// alias stays live for in-flight host tabs during rollout.
 
-describe('Alias parity — /sdk/device and /player/device store identical state', () => {
+describe('/sdk/device and /player/device — shared mechanics, divergent pinning', () => {
   beforeEach(() => {
     initDb(':memory:')
     roomSockets.clear()
   })
 
-  it('both endpoints update roomState.activeDeviceId identically', async () => {
+  it('both endpoints route to the posted device from a clean slate', async () => {
     seedHost()
     await seedRoom()
 
@@ -2293,8 +2405,10 @@ describe('Alias parity — /sdk/device and /player/device store identical state'
       body: JSON.stringify({ deviceId: 'from-canonical' }),
     })
     expect(resCanonical.status).toBe(200)
-    expect(await resCanonical.json()).toEqual({})
+    expect(await resCanonical.json()).toEqual({ adopted: true, activeDeviceId: 'from-canonical' })
     expect(roomSockets.get('ABCD')!.activeDeviceId).toBe('from-canonical')
+
+    roomSockets.get('ABCD')!.deviceExplicit = false // clear the pin the pick just set
 
     const resLegacy = await app.request('/api/rooms/ABCD/sdk/device', {
       method: 'POST',
@@ -2302,8 +2416,28 @@ describe('Alias parity — /sdk/device and /player/device store identical state'
       body: JSON.stringify({ deviceId: 'from-legacy' }),
     })
     expect(resLegacy.status).toBe(200)
-    expect(await resLegacy.json()).toEqual({})
+    expect(await resLegacy.json()).toEqual({ adopted: true, activeDeviceId: 'from-legacy' })
     expect(roomSockets.get('ABCD')!.activeDeviceId).toBe('from-legacy')
+  })
+
+  it('only /player/device marks the routing as an explicit host choice', async () => {
+    seedHost()
+    await seedRoom()
+
+    const app = makeApp()
+    await app.request('/api/rooms/ABCD/sdk/device', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'sdk-1' }),
+    })
+    expect(roomSockets.get('ABCD')!.deviceExplicit).not.toBe(true)
+
+    await app.request('/api/rooms/ABCD/player/device', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'sonos' }),
+    })
+    expect(roomSockets.get('ABCD')!.deviceExplicit).toBe(true)
   })
 })
 
