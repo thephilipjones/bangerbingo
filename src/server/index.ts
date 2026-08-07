@@ -11,8 +11,16 @@ import { roomsRouter } from './rooms.ts'
 import { musicRouter } from './music/router.ts'
 import { setupWebSocketServer, rehydrateRooms } from './ws.ts'
 
-// Init DB at startup (crash fast if it fails)
-initDb(process.env['DB_PATH'] || undefined)
+// Init DB at startup (crash fast if it fails).
+//
+// Under test, default to a private in-memory database. Importing this module
+// used to open the on-disk default (./bangerbingo.db), and three test files
+// import it — so parallel vitest workers all contended on one file. A fast
+// local disk hides that inside better-sqlite3's busy timeout; CI runs on a
+// slower one and failed with SQLITE_BUSY "database is locked", which blocked
+// every deploy. Test files re-init with their own :memory: db regardless.
+const defaultDbPath = config.nodeEnv === 'test' ? ':memory:' : undefined
+initDb(process.env['DB_PATH'] || defaultDbPath)
 
 const app = new Hono<AuthEnv>()
 

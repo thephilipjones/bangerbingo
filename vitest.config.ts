@@ -12,5 +12,10 @@ export default defineConfig({
   test: {
     environment: 'node',
     globals: true,
+    // The 5s default is sized for a fast laptop disk. A few tests are genuinely
+    // file-backed (the initDb migration test writes a real sqlite file), and on
+    // slower CI hardware they exceeded it — failing the run for infrastructure
+    // reasons rather than product ones. Still low enough to catch a hang.
+    testTimeout: 20_000,
   },
 })
