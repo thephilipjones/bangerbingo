@@ -117,6 +117,13 @@
         <p class="status-msg" role="status">No Spotify devices found. Open your Spotify app and press play on any song, then tap Refresh.</p>
       {/if}
     {:else}
+      <!-- Spotify only lists devices that are awake, so a speaker that isn't
+           currently playing simply isn't here. The hint used to appear only when
+           the list was empty, which left a host staring at two devices with no
+           idea the Sonos they wanted just needed waking. -->
+      <p class="wake-hint">
+        Don't see your speaker? Play anything on it in Spotify, then tap Refresh.
+      </p>
       <ul class="device-list" role="listbox" aria-label="Available devices">
         {#each devices as device (device.id)}
           <li
@@ -281,6 +288,14 @@
     padding: 0.5rem 1.25rem;
     margin: 0;
     border-bottom: var(--rule-thin) solid var(--rule);
+  }
+
+  .wake-hint {
+    color: var(--fg-muted);
+    font-size: 0.8rem;
+    line-height: 1.4;
+    margin: 0;
+    padding: 0.15rem 1.25rem 0.75rem;
   }
 
   .device-list {

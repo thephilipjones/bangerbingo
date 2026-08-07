@@ -14,7 +14,7 @@ vi.stubEnv('SESSION_SECRET', 'test_session_secret')
 vi.stubEnv('PORT', '3000')
 vi.stubEnv('NODE_ENV', 'test')
 
-const { generateRoomCode, createRoomWithRetry, roomsRouter, runCasualModeSweep, replayAutoMarksToSocket, shouldAdoptSdkDevice } = await import('../rooms.ts')
+const { generateRoomCode, createRoomWithRetry, roomsRouter, runCasualModeSweep, replayAutoMarksToSocket, shouldAdoptSdkDevice, adoptDeviceDrift } = await import('../rooms.ts')
 const { roomSockets } = await import('../ws.ts')
 const { signUserId } = await import('../auth.ts')
 
@@ -39,6 +39,14 @@ function makeApp() {
 
 function sessionCookie(userId = 'host_1') {
   return `session=${signUserId(userId)}`
+}
+
+// Every track change now opens with adoptDeviceDrift's GET /me/player. 204 is
+// Spotify's "nothing is playing", which the drift check treats as "keep the
+// stored device" — so this stub makes the request explicit in each sequence
+// without changing what the play path does.
+function noDriftResponse(): Response {
+  return new Response(null, { status: 204 }) as unknown as Response
 }
 
 async function seedRoom(hostUserId = 'host_1', code = 'ABCD') {
@@ -1383,9 +1391,9 @@ describe('Spotify Web API device recovery', () => {
     const hostWs = { readyState: 1, send: vi.fn() }
     roomState.host = hostWs as unknown as WebSocket
 
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(null, { status: 200 }) as unknown as Response,
-    )
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(noDriftResponse())
+      .mockResolvedValue(new Response(null, { status: 200 }) as unknown as Response)
 
     const app = makeApp()
     const res = await app.request('/api/rooms/ABCD/round/play', {
@@ -1394,16 +1402,17 @@ describe('Spotify Web API device recovery', () => {
     })
     expect(res.status).toBe(200)
 
-    // Story 12-4 Track B: first song of a fresh round fires a defensive pause
-    // before the play call. Both calls target the active device.
+    // Drift read, then Story 12-4 Track B's defensive pause, then play. The
+    // pause and play both target the active device.
     await vi.waitFor(() => {
-      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      expect(fetchSpy).toHaveBeenCalledTimes(3)
     })
 
-    const pauseUrl = String(fetchSpy.mock.calls[0][0])
+    expect(String(fetchSpy.mock.calls[0][0])).toBe('https://api.spotify.com/v1/me/player')
+    const pauseUrl = String(fetchSpy.mock.calls[1][0])
     expect(pauseUrl).toContain('/me/player/pause')
     expect(pauseUrl).toContain('device_id=device_xyz')
-    const playUrl = String(fetchSpy.mock.calls[1][0])
+    const playUrl = String(fetchSpy.mock.calls[2][0])
     expect(playUrl).toContain('/me/player/play')
     expect(playUrl).toContain('device_id=device_xyz')
 
@@ -1422,10 +1431,11 @@ describe('Spotify Web API device recovery', () => {
     const hostWs = { readyState: 1, send: vi.fn() }
     roomState.host = hostWs as unknown as WebSocket
 
-    // Story 12-4 Track B: first call is the defensive pause (returns 200 here so
-    // it exits cleanly without triggering its own 404 recovery). The play call is
-    // the second fetch and exercises the 404 → transfer → retry path.
+    // Drift read first, then Story 12-4 Track B's defensive pause (200 so it
+    // exits cleanly without triggering its own 404 recovery). The play call is
+    // the third fetch and exercises the 404 → transfer → retry path.
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(noDriftResponse())
       .mockResolvedValueOnce(new Response(null, { status: 200 }) as unknown as Response)
       .mockResolvedValueOnce(new Response('Device not found', { status: 404 }) as unknown as Response)
       .mockResolvedValueOnce(new Response(null, { status: 204 }) as unknown as Response)
@@ -1439,17 +1449,18 @@ describe('Spotify Web API device recovery', () => {
     expect(res.status).toBe(200)
 
     await vi.waitFor(() => {
-      expect(fetchSpy).toHaveBeenCalledTimes(4)
+      expect(fetchSpy).toHaveBeenCalledTimes(5)
     })
 
-    expect(String(fetchSpy.mock.calls[0][0])).toContain('/me/player/pause')
-    expect(String(fetchSpy.mock.calls[1][0])).toContain('/me/player/play')
-    const transferUrl = String(fetchSpy.mock.calls[2][0])
+    expect(String(fetchSpy.mock.calls[0][0])).toBe('https://api.spotify.com/v1/me/player')
+    expect(String(fetchSpy.mock.calls[1][0])).toContain('/me/player/pause')
+    expect(String(fetchSpy.mock.calls[2][0])).toContain('/me/player/play')
+    const transferUrl = String(fetchSpy.mock.calls[3][0])
     expect(transferUrl).toBe('https://api.spotify.com/v1/me/player')
-    const transferInit = fetchSpy.mock.calls[2][1] as RequestInit
+    const transferInit = fetchSpy.mock.calls[3][1] as RequestInit
     expect(transferInit.method).toBe('PUT')
     expect(transferInit.body).toBe(JSON.stringify({ device_ids: ['device_xyz'], play: false }))
-    expect(String(fetchSpy.mock.calls[3][0])).toContain('/me/player/play')
+    expect(String(fetchSpy.mock.calls[4][0])).toContain('/me/player/play')
 
     const sent = collectSent(hostWs)
     expect(sent.find((m) => m.type === 'song:start')).toBeDefined()
@@ -1466,9 +1477,12 @@ describe('Spotify Web API device recovery', () => {
     const hostWs = { readyState: 1, send: vi.fn() }
     roomState.host = hostWs as unknown as WebSocket
 
-    // Story 12-4 Track B: defensive pause fires first (gets 200 so it exits
-    // cleanly); play then hits the 404 → transfer-404 terminal path.
+    // Drift read, then the defensive pause (200 so it exits cleanly); play then
+    // hits the 404 → transfer-404 terminal path. Without the explicit drift stub
+    // the sequence would shift and the *pause* would take the terminal path,
+    // still satisfying the assertions while testing something else entirely.
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(noDriftResponse())
       .mockResolvedValueOnce(new Response(null, { status: 200 }) as unknown as Response)
       .mockResolvedValueOnce(new Response('Device not found', { status: 404 }) as unknown as Response)
       .mockResolvedValueOnce(new Response('Device not found', { status: 404 }) as unknown as Response)
@@ -1483,7 +1497,7 @@ describe('Spotify Web API device recovery', () => {
     await vi.waitFor(() => {
       expect(roomState.activeDeviceId).toBeUndefined()
     })
-    expect(fetchSpy).toHaveBeenCalledTimes(3)
+    expect(fetchSpy).toHaveBeenCalledTimes(4)
 
     const sent = collectSent(hostWs)
     expect(sent.find((m) => m.type === 'host:sdk-stale')).toBeDefined()
@@ -1513,9 +1527,11 @@ describe('Spotify Web API device recovery', () => {
     await vi.waitFor(() => {
       expect(refreshSpy).toHaveBeenCalledWith('host_1')
     })
-    // Story 12-4 Track B: pause + play both hit 401; each fires its own
-    // refreshWithRetry and returns without retry. Two fetches, not one.
-    expect(fetchSpy).toHaveBeenCalledTimes(2)
+    // Three fetches: the drift read plus pause and play. The drift read is a
+    // best-effort probe — it swallows its 401 without triggering a refresh — so
+    // the refreshes come from pause and play, each returning without retry.
+    expect(fetchSpy).toHaveBeenCalledTimes(3)
+    expect(String(fetchSpy.mock.calls[0][0])).toBe('https://api.spotify.com/v1/me/player')
   })
 })
 
@@ -1539,9 +1555,9 @@ describe('Story 12-4 Track B — defensive first-song pause', () => {
     seedActiveRound()
     roomState.host = { readyState: 1, send: vi.fn() } as unknown as WebSocket
 
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(null, { status: 200 }) as unknown as Response,
-    )
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(noDriftResponse())
+      .mockResolvedValue(new Response(null, { status: 200 }) as unknown as Response)
 
     const app = makeApp()
     const res = await app.request('/api/rooms/ABCD/round/play', {
@@ -1551,10 +1567,11 @@ describe('Story 12-4 Track B — defensive first-song pause', () => {
     expect(res.status).toBe(200)
 
     await vi.waitFor(() => {
-      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      expect(fetchSpy).toHaveBeenCalledTimes(3)
     })
-    expect(String(fetchSpy.mock.calls[0][0])).toContain('/me/player/pause')
-    expect(String(fetchSpy.mock.calls[1][0])).toContain('/me/player/play')
+    expect(String(fetchSpy.mock.calls[0][0])).toBe('https://api.spotify.com/v1/me/player')
+    expect(String(fetchSpy.mock.calls[1][0])).toContain('/me/player/pause')
+    expect(String(fetchSpy.mock.calls[2][0])).toContain('/me/player/play')
   })
 
   it('subsequent track change does not fire pause', async () => {
@@ -1570,9 +1587,9 @@ describe('Story 12-4 Track B — defensive first-song pause', () => {
 
     roomState.host = { readyState: 1, send: vi.fn() } as unknown as WebSocket
 
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(null, { status: 200 }) as unknown as Response,
-    )
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(noDriftResponse())
+      .mockResolvedValue(new Response(null, { status: 200 }) as unknown as Response)
 
     const app = makeApp()
     const res = await app.request('/api/rooms/ABCD/round/next', {
@@ -1582,9 +1599,10 @@ describe('Story 12-4 Track B — defensive first-song pause', () => {
     expect(res.status).toBe(200)
 
     await vi.waitFor(() => {
-      expect(fetchSpy).toHaveBeenCalledTimes(1)
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
     })
-    expect(String(fetchSpy.mock.calls[0][0])).toContain('/me/player/play')
+    expect(String(fetchSpy.mock.calls[0][0])).toBe('https://api.spotify.com/v1/me/player')
+    expect(String(fetchSpy.mock.calls[1][0])).toContain('/me/player/play')
   })
 })
 
@@ -1794,6 +1812,142 @@ describe('POST /api/rooms/:code/round/end', () => {
     expect(res.status).toBe(404)
   })
 
+})
+
+// ── Device drift adoption (follow a device the host moved to in Spotify) ──
+
+describe('adoptDeviceDrift', () => {
+  beforeEach(() => {
+    initDb(':memory:')
+    roomSockets.clear()
+    vi.restoreAllMocks()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function playerState(device: unknown): Response {
+    return new Response(JSON.stringify({ device }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }) as unknown as Response
+  }
+
+  function collectSent(ws: { send: unknown }): Record<string, unknown>[] {
+    const mock = ws.send as unknown as { mock: { calls: unknown[][] } }
+    return mock.mock.calls.map((c) => JSON.parse(c[0] as string))
+  }
+
+  it('adopts and pins the device Spotify reports, and tells the host', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'browser-sdk-1'
+    roomState.browserSdkDeviceId = 'browser-sdk-1'
+    const hostWs = { readyState: 1, send: vi.fn() }
+    roomState.host = hostWs as unknown as WebSocket
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      playerState({ id: 'sonos-first-floor', name: 'First Floor', type: 'Speaker' }),
+    )
+
+    await adoptDeviceDrift('ABCD', roomState)
+
+    expect(roomState.activeDeviceId).toBe('sonos-first-floor')
+    expect(roomState.deviceExplicit).toBe(true)
+    const sent = collectSent(hostWs)
+    expect(sent.find((m) => m.type === 'host:device-changed')).toMatchObject({
+      device: { id: 'sonos-first-floor', name: 'First Floor', type: 'Speaker' },
+    })
+  })
+
+  it('does not pin when the host moved back to the browser player', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'sonos-first-floor'
+    roomState.browserSdkDeviceId = 'browser-sdk-1'
+    roomState.deviceExplicit = true
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      playerState({ id: 'browser-sdk-1', name: 'Bangerbingo', type: 'Computer' }),
+    )
+
+    await adoptDeviceDrift('ABCD', roomState)
+
+    expect(roomState.activeDeviceId).toBe('browser-sdk-1')
+    // The SDK owns this id and may re-register it — pinning would fight that.
+    expect(roomState.deviceExplicit).toBe(false)
+  })
+
+  it('keeps the stored device when Spotify reports nothing playing (204)', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'sonos-first-floor'
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }) as unknown as Response)
+
+    await adoptDeviceDrift('ABCD', roomState)
+    expect(roomState.activeDeviceId).toBe('sonos-first-floor')
+  })
+
+  it.each([
+    ['an error status', new Response('nope', { status: 500 })],
+    ['an unparseable body', new Response('<html>', { status: 200 })],
+  ])('keeps the stored device on %s', async (_label, response) => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'sonos-first-floor'
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(response as unknown as Response)
+
+    await adoptDeviceDrift('ABCD', roomState)
+    expect(roomState.activeDeviceId).toBe('sonos-first-floor')
+  })
+
+  it('keeps the stored device when the network call throws', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'sonos-first-floor'
+
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('ECONNRESET'))
+
+    await adoptDeviceDrift('ABCD', roomState)
+    expect(roomState.activeDeviceId).toBe('sonos-first-floor')
+  })
+
+  it('stays quiet when the reported device is already the active one', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'sonos-first-floor'
+    const hostWs = { readyState: 1, send: vi.fn() }
+    roomState.host = hostWs as unknown as WebSocket
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      playerState({ id: 'sonos-first-floor', name: 'First Floor', type: 'Speaker' }),
+    )
+
+    await adoptDeviceDrift('ABCD', roomState)
+    expect(collectSent(hostWs).find((m) => m.type === 'host:device-changed')).toBeUndefined()
+  })
+
+  it('adopts even when no device was stored yet', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      playerState({ id: 'sonos-first-floor', name: 'First Floor', type: 'Speaker' }),
+    )
+
+    await adoptDeviceDrift('ABCD', roomState)
+    expect(roomState.activeDeviceId).toBe('sonos-first-floor')
+  })
 })
 
 // ── SDK device adoption rule ──────────────────────────────────────────────

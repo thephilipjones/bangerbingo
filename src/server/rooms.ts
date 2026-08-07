@@ -118,6 +118,56 @@ async function callSpotifyOnDevice(
   }
 }
 
+// Spotify — not Bangerbingo — is the authority on where the host is listening.
+// When the host moves playback in the Spotify app (or wakes a speaker that was
+// asleep when the picker last ran), nothing tells the server: /host/resume only
+// runs on socket connect and reconnect. Without this check the next track change
+// re-targets the stored device and yanks audio back, which is exactly the
+// "switched to the Sonos, next song jumped back to the laptop" failure.
+//
+// Deliberately forgiving: any transport error, non-2xx, 204 (nothing playing) or
+// unparseable body leaves the stored device alone. Adopting on a bad read would
+// be worse than doing nothing.
+export async function adoptDeviceDrift(roomCode: string, roomState: RoomState): Promise<void> {
+  const host = getHostById(roomState.hostUserId)
+  if (!host?.access_token) return
+
+  let res: Response
+  try {
+    res = await fetch('https://api.spotify.com/v1/me/player', {
+      headers: { Authorization: `Bearer ${host.access_token}` },
+    })
+  } catch (err) {
+    console.warn('[spotify:drift] fetch failed', err)
+    return
+  }
+  if (res.status === 204 || !res.ok) return
+
+  const body = await res.json().catch(() => null) as {
+    device?: { id?: string | null; name?: string; type?: string } | null
+  } | null
+  const device = body?.device
+  if (!device || typeof device.id !== 'string' || device.id === '') return
+  if (device.id === roomState.activeDeviceId) return
+
+  const previous = roomState.activeDeviceId ?? 'none'
+  roomState.activeDeviceId = device.id
+  // A move the host made in the Spotify app is as deliberate as one made in our
+  // picker, so pin it — unless they moved back to the browser player, which the
+  // SDK is entitled to re-register on its own.
+  roomState.deviceExplicit = device.id !== roomState.browserSdkDeviceId
+  persistRoomState(roomCode)
+  broadcast(roomCode, {
+    type: 'host:device-changed',
+    device: {
+      id: device.id,
+      name: typeof device.name === 'string' ? device.name : 'Spotify device',
+      type: typeof device.type === 'string' ? device.type : 'Unknown',
+    },
+  })
+  console.log(`[spotify:drift] code=${roomCode} adopted ${device.id} (was ${previous})`)
+}
+
 // Casual Mode (Story 8-5) — per-player auto-mark sweep. Scans each target player's
 // card for tiles whose trackId appears in songHistory (excluding the current song),
 // and emits `square:auto-marked` with only the newly-matched indices. Idempotent via
@@ -304,29 +354,37 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
     activeDeviceId: roomState.activeDeviceId,
   })
 
-  if (needsDefensivePause) {
-    callSpotifyOnDevice(roomCode, roomState, 'pause', (deviceId, token) => ({
-      url: `https://api.spotify.com/v1/me/player/pause?device_id=${encodeURIComponent(deviceId)}`,
-      init: {
-        method: 'PUT' as const,
-        headers: { Authorization: `Bearer ${token}` },
-      },
-    })).catch(() => {})
-  }
+  // Sequenced so the drift read always precedes the writes it informs — the
+  // pause and play must target whatever device Spotify says is current, not the
+  // one we held a moment ago. Still fire-and-forget as a whole: the song:start
+  // broadcast above has already gone out and must not wait on Spotify.
+  void (async () => {
+    if (isTrackChange) await adoptDeviceDrift(roomCode, roomState)
 
-  callSpotifyOnDevice(roomCode, roomState, 'play',
-    isTrackChange
-      ? startBuildRequest
-      : (deviceId, token) => ({
-          url: `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`,
-          init: {
-            method: 'PUT' as const,
-            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({}),
-          },
-        }),
-    startBuildRequest,
-  ).catch(() => {})
+    if (needsDefensivePause) {
+      await callSpotifyOnDevice(roomCode, roomState, 'pause', (deviceId, token) => ({
+        url: `https://api.spotify.com/v1/me/player/pause?device_id=${encodeURIComponent(deviceId)}`,
+        init: {
+          method: 'PUT' as const,
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      })).catch(() => {})
+    }
+
+    await callSpotifyOnDevice(roomCode, roomState, 'play',
+      isTrackChange
+        ? startBuildRequest
+        : (deviceId, token) => ({
+            url: `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`,
+            init: {
+              method: 'PUT' as const,
+              headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({}),
+            },
+          }),
+      startBuildRequest,
+    ).catch(() => {})
+  })()
 
   // P4: capture roundNumber so stale timers from a previous round don't fire against a new one
   const capturedRoundNumber = round.roundNumber

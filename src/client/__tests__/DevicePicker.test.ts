@@ -59,6 +59,14 @@ describe('DevicePicker', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
+  it('tells the host how to surface a speaker that is asleep', async () => {
+    mount()
+    await screen.findByText('Living Room')
+    // Shown alongside a populated list, not just an empty one: an idle Sonos is
+    // absent from Spotify's device list while other devices are present.
+    expect(screen.getByText(/Don't see your speaker/i)).toBeTruthy()
+  })
+
   it('Refresh re-fetches the device list', async () => {
     mount()
     await screen.findByText('Living Room')
