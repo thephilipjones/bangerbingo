@@ -93,7 +93,10 @@ async function callSpotifyOnDevice(
         const transferBody = await transferRes.text().catch(() => '')
         console.error(`[spotify:${label}] transfer failed ${transferRes.status}`, transferBody)
         if (transferRes.status === 404) {
+          // Device is gone for good — drop the pin too so the reinitialised SDK
+          // (or the next pick) is free to take over routing.
           roomState.activeDeviceId = undefined
+          roomState.deviceExplicit = false
           broadcast(roomCode, { type: 'host:sdk-stale' })
         }
         return
@@ -715,11 +718,31 @@ roomsRouter.post('/rooms/:code/round/pause', requireAuth, (ctx) => {
   return ctx.json({})
 })
 
-// Unified handler: POST /rooms/:code/player/device (canonical) +
-// POST /rooms/:code/sdk/device (legacy alias — SDK `ready` callback).
+// Decides whether an SDK `ready` registration may take over playback routing.
+//
+// The browser SDK re-announces itself on every connect, reinit, and tab refresh,
+// each time with a device id that Spotify may have rotated. Left unguarded that
+// announcement overwrites activeDeviceId, so a host who picked a Connect speaker
+// gets yanked back into a (frequently silent) browser player on the next track.
+//
+// Adopt when: nothing is routed yet, the host never picked deliberately, or the
+// deliberate pick *was* the browser — the last case covers id rotation, where the
+// host still means "play here" but the id has changed underneath them.
+export function shouldAdoptSdkDevice(state: {
+  activeDeviceId?: string
+  browserSdkDeviceId?: string
+  deviceExplicit?: boolean
+}, newSdkDeviceId: string): boolean {
+  if (!state.activeDeviceId) return true
+  if (state.deviceExplicit !== true) return true
+  return state.activeDeviceId === state.browserSdkDeviceId || state.activeDeviceId === newSdkDeviceId
+}
+
+// Unified handler: POST /rooms/:code/player/device (canonical, `source: 'host'`)
+// + POST /rooms/:code/sdk/device (SDK `ready` callback, `source: 'sdk'`).
 // When round is active-playing and the id changes, transfer Spotify
 // playback to the new device; otherwise just store the selection.
-const handleSetPlayerDevice = async (ctx: Context<AuthEnv>) => {
+const handleSetPlayerDevice = (source: 'host' | 'sdk') => async (ctx: Context<AuthEnv>) => {
   const host = ctx.var.host
   const code = ctx.req.param('code')
   if (!code) return ctx.json({ message: 'Room not found' }, 404)
@@ -738,9 +761,25 @@ const handleSetPlayerDevice = async (ctx: Context<AuthEnv>) => {
   const round = roomState.currentRound
   const isActivePlaying = !!round && round.active && !round.paused
 
+  if (source === 'sdk') {
+    // Register the browser player regardless — Spotify needs it known, and a
+    // later explicit "play in this browser" pick has to be able to match it.
+    if (!shouldAdoptSdkDevice(roomState, newId)) {
+      console.log(`[spotify:device] code=${code} sdk registration ignored — host pinned ${roomState.activeDeviceId}`)
+      roomState.browserSdkDeviceId = newId
+      persistRoomState(code)
+      return ctx.json({ adopted: false, activeDeviceId: roomState.activeDeviceId })
+    }
+    roomState.browserSdkDeviceId = newId
+  }
+
   // Same-device no-op during active playback (AC #17)
   if (isActivePlaying && roomState.activeDeviceId === newId) {
-    return ctx.json({})
+    if (source === 'host' && roomState.deviceExplicit !== true) {
+      roomState.deviceExplicit = true
+      persistRoomState(code)
+    }
+    return ctx.json({ adopted: true, activeDeviceId: newId })
   }
 
   if (isActivePlaying && roomState.activeDeviceId !== newId) {
@@ -766,12 +805,13 @@ const handleSetPlayerDevice = async (ctx: Context<AuthEnv>) => {
   }
 
   roomState.activeDeviceId = newId
+  if (source === 'host') roomState.deviceExplicit = true
   persistRoomState(code)
-  return ctx.json({})
+  return ctx.json({ adopted: true, activeDeviceId: newId })
 }
 
-roomsRouter.post('/rooms/:code/player/device', requireAuth, handleSetPlayerDevice)
-roomsRouter.post('/rooms/:code/sdk/device', requireAuth, handleSetPlayerDevice)
+roomsRouter.post('/rooms/:code/player/device', requireAuth, handleSetPlayerDevice('host'))
+roomsRouter.post('/rooms/:code/sdk/device', requireAuth, handleSetPlayerDevice('sdk'))
 
 // Lists Spotify Connect devices available to the host. Client (Story 10-2)
 // renders the picker from this response; fields match Spotify's own shape.
@@ -897,6 +937,9 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
   // the case where the user transferred playback from Spotify directly.
   if (roomState.activeDeviceId !== device.id) {
     roomState.activeDeviceId = device.id
+    // A device the host moved to inside the Spotify app is as deliberate as one
+    // picked in our own UI — pin it so SDK re-registration can't undo it.
+    roomState.deviceExplicit = device.id !== roomState.browserSdkDeviceId
     persistRoomState(code)
     broadcast(code, { type: 'host:device-changed', device: spotifyDevice })
   }

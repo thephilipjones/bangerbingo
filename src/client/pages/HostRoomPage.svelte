@@ -65,6 +65,13 @@
   let sdkReinitializing = false
   let preferredDeviceId: string | undefined = undefined
   let initialDevicesController: AbortController | undefined
+  // Browsers with autoplay restrictions won't let the SDK's audio element make
+  // sound until it's been activated from inside a user gesture. Without this the
+  // browser device registers, accepts the transfer, and reports "playing" while
+  // staying silent — the failure looks like a Spotify problem, not a policy one.
+  let sdkAudioActivated = false
+  let sdkActivationInFlight = false
+  let gestureListener: (() => void) | null = null
 
   // Story 12-2: mobile-first branch state
   const mobileHost = isMobileHost()
@@ -306,13 +313,18 @@
     })
     player.addListener('ready', async ({ device_id }) => {
       sdkReinitializing = false
-      await fetch(`/api/rooms/${code}/sdk/device`, {
+      const res = await fetch(`/api/rooms/${code}/sdk/device`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ deviceId: device_id }),
-      })
+      }).catch(() => null)
+      // The server refuses to adopt the browser when the host has pinned a
+      // Connect device (speaker, phone, Sonos). Older servers answer `{}`, which
+      // reads as adopted — matching their behaviour.
+      const payload = res && res.ok ? await res.json().catch(() => null) as { adopted?: boolean } | null : null
+      const adopted = payload?.adopted !== false
       sdkReady = true
-      if (selectedDevice === null) {
+      if (adopted && selectedDevice === null) {
         selectedDevice = { id: device_id, name: 'Bangerbingo (this browser)', type: 'Computer' }
       }
       // Story 12-2 AC #9/#10: clear reconnect gate and flush any pending play action.
@@ -345,6 +357,28 @@
     player.connect()
   }
 
+  // Must run synchronously inside a real user gesture, so it hangs off the first
+  // pointer/key event on the page rather than a specific button. Retries on the
+  // next gesture if the player isn't up yet or activation rejects.
+  function activateSdkAudio() {
+    if (mobileHost || sdkAudioActivated || sdkActivationInFlight || !player) return
+    sdkActivationInFlight = true
+    player.activateElement()
+      .then(() => {
+        sdkAudioActivated = true
+        removeGestureListener()
+      })
+      .catch((err) => { console.warn('[host] SDK activateElement failed — will retry on next gesture', err) })
+      .finally(() => { sdkActivationInFlight = false })
+  }
+
+  function removeGestureListener() {
+    if (!gestureListener) return
+    document.removeEventListener('pointerdown', gestureListener, true)
+    document.removeEventListener('keydown', gestureListener, true)
+    gestureListener = null
+  }
+
   function reinitSdk() {
     if (mobileHost) return // Story 12-2: no SDK on mobile
     if (sdkReinitializing) return
@@ -355,7 +389,17 @@
     sdkFailed = false
     sdkErrorFired = false
     if (selectedDevice?.name === 'Bangerbingo (this browser)') selectedDevice = null
+    // Fresh player, fresh audio element — the old activation doesn't carry over.
+    sdkAudioActivated = false
+    listenForActivationGesture()
     initSdkPlayer()
+  }
+
+  function listenForActivationGesture() {
+    if (mobileHost || gestureListener) return
+    gestureListener = () => activateSdkAudio()
+    document.addEventListener('pointerdown', gestureListener, true)
+    document.addEventListener('keydown', gestureListener, true)
   }
 
   // Story 12-2 AC #2/#3: choose the best Spotify device for mobile host.
@@ -460,6 +504,7 @@
     // Story 12-2 AC #1: on mobile, skip Web Playback SDK entirely. Spotify app
     // acts as the default Connect target.
     if (!mobileHost) {
+      listenForActivationGesture()
       if ((window as any).Spotify) {
         initSdkPlayer()
       } else {
@@ -478,12 +523,18 @@
       initialDevicesController = new AbortController()
       const ctrl = initialDevicesController
       getDevices(code, ctrl.signal)
-        .then((result) => {
+        .then(async (result) => {
           if (ctrl.signal.aborted) return
           const hit = result.devices.find(d => d.id === capturedPreferredId && !d.is_restricted)
-          if (hit) {
-            selectedDevice = { id: hit.id, name: hit.name, type: hit.type }
-          }
+          if (!hit || hit.id === null) return
+          selectedDevice = { id: hit.id, name: hit.name, type: hit.type }
+          // Story 10-3 AC #3: the saved device wins over the SDK default. Display
+          // alone isn't enough — without this POST the server keeps routing to
+          // the browser while the chip claims otherwise, so a refresh mid-session
+          // silently moves audio off the host's speaker.
+          const res = await postSetDevice(code, hit.id).catch(() => null)
+          if (ctrl.signal.aborted) return
+          if (!res || !res.ok) console.warn('[host] could not re-pin saved device', hit.id)
         })
         .catch(() => { /* aborted or network error; fall back to SDK default */ })
     }
@@ -629,6 +680,7 @@
     if (hostMessageTimer) { clearTimeout(hostMessageTimer); hostMessageTimer = null }
     initialDevicesController?.abort()
     mobileDeviceController?.abort()
+    removeGestureListener()
     if (visibilityListener) {
       document.removeEventListener('visibilitychange', visibilityListener)
       visibilityListener = null

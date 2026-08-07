@@ -90,6 +90,15 @@ export interface RoomState {
   pendingRound?: RoundConfig
   currentRound?: RoundState
   activeDeviceId?: string
+  // Last device id the host browser's Web Playback SDK reported via `ready`.
+  // Tracked separately from activeDeviceId so a re-fired `ready` (reconnect,
+  // reinit, tab refresh) can be told apart from a deliberate device choice.
+  browserSdkDeviceId?: string
+  // True when activeDeviceId came from a deliberate host action — the device
+  // picker, or a transfer the host made in the Spotify app that /host/resume
+  // adopted. Gates SDK auto-registration from stealing playback back into the
+  // browser. See shouldAdoptSdkDevice in rooms.ts.
+  deviceExplicit?: boolean
   sessionStats: SessionStats
   // Casual Mode (Story 8-4; Story 9-2 persists across rounds): not persisted —
   // resets between sessions. Only changes via explicit player or host action.
@@ -122,6 +131,8 @@ export function persistRoomState(code: string): void {
     hostHasEverConnected: room.hostHasEverConnected,
     pendingRound: room.pendingRound,
     activeDeviceId: room.activeDeviceId,
+    browserSdkDeviceId: room.browserSdkDeviceId,
+    deviceExplicit: room.deviceExplicit,
     // Story 13-2: persist Casual Mode so opt-ins survive server restart.
     // allowCasualMode is also inside currentRound.config; top-level copy
     // keeps AC-2's rehydrate contract explicit.
@@ -177,6 +188,8 @@ export function rehydrateRooms(): void {
       guests: new Map(),
       pendingRound: snap.pendingRound,
       activeDeviceId: snap.activeDeviceId ?? snap.sdkDeviceId,
+      browserSdkDeviceId: snap.browserSdkDeviceId,
+      deviceExplicit: snap.deviceExplicit === true,
       sessionStats: emptySessionStats(),
       playerCasualModes: restoredCasualModes,
       pendingClaims: new Set(),
