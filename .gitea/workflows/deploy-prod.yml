@@ -57,5 +57,15 @@ jobs:
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: 2222
           script: |
+            set -euo pipefail
             TAG="${{ github.event.inputs.tag || github.ref_name }}"
-            cd /srv/bangerbingo/prod && git fetch --tags && git checkout "$TAG" && docker compose up -d --build
+            cd /srv/bangerbingo/prod
+            # See deploy-staging.yml: a successful fetch can still exit non-zero
+            # when Gitea's key-stamp call times out, which used to abort the
+            # chain before the rebuild.
+            git fetch origin --tags || echo "fetch reported failure — verifying below"
+            # Fails loudly if the tag never arrived, instead of redeploying
+            # whatever was already checked out.
+            git checkout "refs/tags/$TAG"
+            docker compose up -d --build
+            test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")"

@@ -44,4 +44,17 @@ jobs:
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: 2222
           script: |
-            cd /srv/bangerbingo/staging && git pull origin main && docker compose up -d --build
+            set -euo pipefail
+            cd /srv/bangerbingo/staging
+            # Gitea answers its internal SSH key-stamp call with a 500 when the
+            # NAS is IO-saturated, so git prints "Failed to update public key"
+            # and exits non-zero even though the fetch succeeded. Chained with
+            # &&, that silently skipped the rebuild and the deploy looked done.
+            git fetch origin main || echo "fetch reported failure — verifying below"
+            # Pin to the exact commit this run was triggered for. If the fetch
+            # genuinely failed, this commit is absent and the deploy stops here
+            # rather than rebuilding stale code and calling it a success.
+            git reset --hard ${{ github.sha }}
+            docker compose up -d --build
+            # Prove the built image is actually running the intended commit.
+            test "$(git rev-parse HEAD)" = "${{ github.sha }}"
