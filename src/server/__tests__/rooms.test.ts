@@ -2076,6 +2076,60 @@ describe('POST /api/rooms/:code/sdk/device', () => {
     expect(roomSockets.get('ABCD')!.deviceExplicit).not.toBe(true)
   })
 
+  // Regression: a mid-round SDK re-registration whose reissue failed used to
+  // revert activeDeviceId to a value a prior 404 had already cleared, so the
+  // room lost its device entirely and played the next songs into silence.
+  it('keeps the browser as target when a mid-round reissue fails, rather than clearing it', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = undefined // a previous 404 already cleared it
+    const round = seedActiveRound()
+    round.currentSongIndex = 0 // mid-song, so the transfer/reissue path runs
+    roomState.host = { readyState: 1, send: vi.fn() } as unknown as WebSocket
+
+    // Spotify rejects the just-announced device id, so the reissue fails.
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('Device not found', { status: 404 }) as unknown as Response,
+    )
+
+    const app = makeApp()
+    const res = await app.request('/api/rooms/ABCD/sdk/device', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'browser-sdk-new' }),
+    })
+
+    expect(res.status).toBe(200)
+    expect(roomState.activeDeviceId).toBe('browser-sdk-new')
+    vi.restoreAllMocks()
+  })
+
+  it('still 502s an explicit pick whose transfer fails, so the host can choose another', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'previous-device'
+    const round = seedActiveRound()
+    round.currentSongIndex = 0 // mid-song, so the transfer/reissue path runs
+    roomState.host = { readyState: 1, send: vi.fn() } as unknown as WebSocket
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('Device not found', { status: 404 }) as unknown as Response,
+    )
+
+    const app = makeApp()
+    const res = await app.request('/api/rooms/ABCD/player/device', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'unreachable-speaker' }),
+    })
+
+    expect(res.status).toBe(502)
+    expect(roomState.activeDeviceId).toBe('previous-device')
+    vi.restoreAllMocks()
+  })
+
   it('403 — wrong host', async () => {
     seedHost('host_1')
     seedHost('host_2')

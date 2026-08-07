@@ -138,34 +138,43 @@ export async function adoptDeviceDrift(roomCode: string, roomState: RoomState): 
       headers: { Authorization: `Bearer ${host.access_token}` },
     })
   } catch (err) {
-    console.warn('[spotify:drift] fetch failed', err)
+    console.warn(`[spotify:drift] code=${roomCode} read failed —`, err)
     return
   }
-  if (res.status === 204 || !res.ok) return
+  if (res.status === 204 || !res.ok) {
+    // Logged rather than swallowed: a silent ignore path here is indistinguishable
+    // from "the check never ran", which is exactly what made a live Sonos failure
+    // impossible to diagnose from the logs.
+    console.log(`[spotify:drift] code=${roomCode} status=${res.status} reported=none active=${roomState.activeDeviceId ?? 'none'} action=keep`)
+    return
+  }
 
   const body = await res.json().catch(() => null) as {
     device?: { id?: string | null; name?: string; type?: string } | null
   } | null
   const device = body?.device
-  if (!device || typeof device.id !== 'string' || device.id === '') return
-  if (device.id === roomState.activeDeviceId) return
+  const reported = typeof device?.id === 'string' && device.id !== '' ? device.id : null
+  if (!reported || reported === roomState.activeDeviceId) {
+    console.log(`[spotify:drift] code=${roomCode} status=${res.status} reported=${reported ?? 'none'}${device?.name ? ` (${device.name})` : ''} active=${roomState.activeDeviceId ?? 'none'} action=keep`)
+    return
+  }
 
   const previous = roomState.activeDeviceId ?? 'none'
-  roomState.activeDeviceId = device.id
+  roomState.activeDeviceId = reported
   // A move the host made in the Spotify app is as deliberate as one made in our
   // picker, so pin it — unless they moved back to the browser player, which the
   // SDK is entitled to re-register on its own.
-  roomState.deviceExplicit = device.id !== roomState.browserSdkDeviceId
+  roomState.deviceExplicit = reported !== roomState.browserSdkDeviceId
   persistRoomState(roomCode)
   broadcast(roomCode, {
     type: 'host:device-changed',
     device: {
-      id: device.id,
-      name: typeof device.name === 'string' ? device.name : 'Spotify device',
-      type: typeof device.type === 'string' ? device.type : 'Unknown',
+      id: reported,
+      name: typeof device?.name === 'string' ? device.name : 'Spotify device',
+      type: typeof device?.type === 'string' ? device.type : 'Unknown',
     },
   })
-  console.log(`[spotify:drift] code=${roomCode} adopted ${device.id} (was ${previous})`)
+  console.log(`[spotify:drift] code=${roomCode} status=${res.status} reported=${reported}${device?.name ? ` (${device.name})` : ''} active=${previous} action=adopt`)
 }
 
 // Casual Mode (Story 8-5) — per-player auto-mark sweep. Scans each target player's
@@ -854,9 +863,20 @@ const handleSetPlayerDevice = (source: 'host' | 'sdk') => async (ctx: Context<Au
       roomState.activeDeviceId = newId
       const ok = await reissueExpectedTrack(code, roomState, expectedTrack.id, round!.config.clipDuration === 'full' ? 0 : SEEK_POSITION_MS, freshHost.access_token)
       if (!ok) {
-        console.error('[spotify:transfer] reissue failed', { code, deviceId: newId })
-        roomState.activeDeviceId = prevDeviceId
-        return ctx.json({ message: 'Device unavailable — pick another' }, 502)
+        console.error('[spotify:transfer] reissue failed', { code, source, deviceId: newId })
+        // An explicit pick that can't be transferred to is a real dead end — tell
+        // the host so they can choose another device.
+        if (source === 'host') {
+          roomState.activeDeviceId = prevDeviceId
+          return ctx.json({ message: 'Device unavailable — pick another' }, 502)
+        }
+        // An SDK registration is not a request to move audio, so its failure must
+        // not be destructive. Spotify routinely rejects a just-announced device id
+        // for a moment; reverting here restored a prevDeviceId that a prior 404
+        // had already cleared, leaving the room with no device at all and playing
+        // the next songs into silence. Keep the browser as the routing target and
+        // let the next track change use it.
+        console.warn(`[spotify:transfer] code=${code} keeping sdk device ${newId} despite failed reissue`)
       }
     }
     // index = -1: no song yet — skip; the upcoming startSong call will target the new activeDeviceId.
