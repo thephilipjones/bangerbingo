@@ -147,9 +147,12 @@ Create a `.env` file on the host from `.env.example` — never commit `.env`.
 | `SPOTIFY_CLIENT_SECRET` | Yes | From Spotify developer dashboard |
 | `SPOTIFY_REDIRECT_URI` | Yes | Must match registered redirect URI exactly |
 | `SESSION_SECRET` | Yes | Long random string for cookie signing |
+| `WS_ALLOWED_ORIGINS` | Yes in production | Comma-separated exact origins allowed to open a WebSocket, scheme included (e.g. `https://bangerbingo.net`). The server refuses to boot without it when `NODE_ENV=production`. Leave blank in dev — localhost, 127.0.0.1 and `*.ts.net` are allowed automatically |
 | `APP_DOMAIN` | Yes | Public domain or tailnet hostname — required by Caddy (e.g. `bingo.example.com` or `bingo.tail-abc123.ts.net`) |
 | `PORT` | No | Defaults to 3000 |
 | `DB_PATH` | No | Set by compose to `/data/bangerbingo.db`; default `./bangerbingo.db` |
+
+> **Each environment needs its own `WS_ALLOWED_ORIGINS`.** It must name that environment's own hostname — staging's value is not prod's. Getting this wrong used to be invisible: HTTP kept serving, `/healthz` kept passing, and only WebSockets died, so every room start failed with "Room session not active". The boot guard now turns that into a loud startup failure instead.
 
 ### Docker Compose commands
 
@@ -294,7 +297,7 @@ The `-p` (project name) flag prefixes all Docker resources:
 | Caddy volume | `bb-staging_caddy_data` | `bb-prod_caddy_data` |
 | Env file | `.env.staging` | `.env.prod` |
 
-Each env file needs its own `APP_DOMAIN`, `SPOTIFY_REDIRECT_URI`, and `SESSION_SECRET`.
+Each env file needs its own `APP_DOMAIN`, `SPOTIFY_REDIRECT_URI`, `SESSION_SECRET`, and `WS_ALLOWED_ORIGINS`.
 
 The shared Caddy instance (`docker-compose.caddy.yml`) routes by hostname to the correct upstream container. Neither app stack exposes ports directly — Caddy owns 80/443.
 
