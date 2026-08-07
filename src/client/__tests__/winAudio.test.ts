@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { playWinAudio, _resetAudioContextForTesting } from '../lib/winAudio.ts'
+import type { AudioPreset } from '../lib/api.ts'
 
 function makeAudioContextMock() {
   const stop = vi.fn()

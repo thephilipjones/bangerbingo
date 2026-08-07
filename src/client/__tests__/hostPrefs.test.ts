@@ -52,7 +52,7 @@ describe('hostPrefs', () => {
       clipDuration: 30,
       titleRevealDelay: 10,
       audioPreset: 'deadpan',
-      allowCasualMode: false,
+      allowCasualMode: true, // casual mode defaults on since 6e99e0f
     })
   })
 
