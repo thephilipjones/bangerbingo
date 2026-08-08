@@ -1,0 +1,37 @@
+name: Runner Smoke
+
+# Verification harness for the 2026-08-08 "runner goes deaf after one job"
+# incident. Two chained jobs in ONE run, because a single passing job proves
+# nothing here: the failure was always that the SECOND claim never happened.
+#
+# Job `second` needs `first`, so it only becomes claimable after `first`
+# finishes. That is the exact shape that used to strand the `deploy` job of
+# deploy-staging.yml in `waiting` until Gitea's ~12min reaper failed it with
+# log_length 0.
+#
+# Deliberately has no checkout and no container: image — it must exercise the
+# claim path, not npm or the network.
+
+on:
+  push:
+    branches: [ci-smoke]
+  workflow_dispatch:
+
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    steps:
+      - name: First job
+        run: |
+          echo "first job claimed at $(date -u +%H:%M:%SZ)"
+          sleep 5
+          echo "first job done"
+
+  second:
+    needs: first
+    runs-on: ubuntu-latest
+    steps:
+      - name: Second job
+        run: |
+          echo "second job claimed at $(date -u +%H:%M:%SZ)"
+          echo "if you can read this, the runner claimed a second task without a restart"
