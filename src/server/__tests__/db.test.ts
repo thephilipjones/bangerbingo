@@ -162,7 +162,16 @@ describe('initDb migration for host_name column', () => {
     const fs = await import('node:fs')
     const os = await import('node:os')
     const path = await import('node:path')
-    const tmpPath = path.join(os.tmpdir(), `bb-migration-test-${Date.now()}-${Math.random()}.db`)
+    // This is the only test that needs a real file — verifying the migration
+    // requires two separate connections to the same database. That made it the
+    // only test whose runtime depends on disk: on a contended host it blocked
+    // inside better-sqlite3's synchronous native calls, which vitest's timeout
+    // cannot interrupt, so it failed as "timed out" while the suite around it
+    // passed. Prefer RAM-backed /dev/shm so the migration logic is tested
+    // rather than the storage underneath it.
+    const ramDir = '/dev/shm'
+    const tmpDir = fs.existsSync(ramDir) ? ramDir : os.tmpdir()
+    const tmpPath = path.join(tmpDir, `bb-migration-test-${Date.now()}-${Math.random()}.db`)
     try {
       const seedDb = new Database(tmpPath)
       seedDb.exec(`
