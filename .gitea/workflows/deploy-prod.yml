@@ -12,7 +12,13 @@ on:
 
 concurrency:
   group: deploy-prod
-  cancel-in-progress: true
+  # Queue, never cancel. Gitea IGNORED this whole block until 1.26 — the server
+  # on ds1621 was 1.25.5, so `cancel-in-progress: true` had never once taken
+  # effect. Gitea 1.27 honors it, at which point a second prod-* tag would
+  # cancel a running deploy partway through the appleboy/ssh-action step and
+  # leave production half-updated. Serialising is the behavior this always
+  # looked like it had.
+  cancel-in-progress: false
 
 jobs:
   ci:
