@@ -2,7 +2,12 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    # main is deliberately excluded: deploy-staging.yml runs an identical ci job
+    # on every push to main, so keeping '**' here ran the whole suite twice per
+    # push — two npm ci + lint + test + build cycles on a host where disk
+    # contention has already broken a test. This workflow covers feature
+    # branches and PRs; deploy-staging.yml owns main.
+    branches-ignore: [main]
   pull_request:
 
 jobs:

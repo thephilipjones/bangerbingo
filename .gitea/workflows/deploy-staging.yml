@@ -58,3 +58,19 @@ jobs:
             docker compose up -d --build
             # Prove the built image is actually running the intended commit.
             test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+            # ...and that it actually serves. `compose up -d` only proves the
+            # container started; a process that exits on bad config — the
+            # WS_ALLOWED_ORIGINS boot guard is exactly this — would otherwise
+            # leave a green deploy sitting over a dead site.
+            PORT=$(grep -E '^PORT=' .env | head -1 | cut -d= -f2 | tr -d '"[:space:]')
+            PORT=${PORT:-3000}
+            for i in $(seq 1 30); do
+              if curl -fsS -m 5 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null | grep -q '"ok":true'; then
+                echo "health check passed on port ${PORT} after ${i} attempt(s)"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "health check FAILED — /healthz never reported ok within 60s"
+            docker compose logs --tail 40
+            exit 1

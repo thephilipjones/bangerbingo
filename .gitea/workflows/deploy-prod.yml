@@ -69,3 +69,18 @@ jobs:
             git checkout "refs/tags/$TAG"
             docker compose up -d --build
             test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$TAG^{commit}")"
+            # Serving, not merely started — see deploy-staging.yml. This matters
+            # more here: a prod container that boots and immediately exits would
+            # otherwise be reported as a successful release.
+            PORT=$(grep -E '^PORT=' .env | head -1 | cut -d= -f2 | tr -d '"[:space:]')
+            PORT=${PORT:-3000}
+            for i in $(seq 1 30); do
+              if curl -fsS -m 5 "http://127.0.0.1:${PORT}/healthz" 2>/dev/null | grep -q '"ok":true'; then
+                echo "health check passed on port ${PORT} after ${i} attempt(s)"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "health check FAILED — /healthz never reported ok within 60s"
+            docker compose logs --tail 40
+            exit 1
