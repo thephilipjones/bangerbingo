@@ -1,3 +1,5 @@
+import { spotifyFetch } from '../spotifyFetch.ts'
+
 // ── Error types ────────────────────────────────────────────────────────────
 
 export class SpotifyApiError extends Error {
@@ -75,7 +77,7 @@ export async function searchPlaylists(
   url.searchParams.set('limit', '10')
   url.searchParams.set('offset', String(offset))
 
-  const res = await fetch(url.toString(), {
+  const res = await spotifyFetch(url.toString(), {
     headers: { Authorization: `Bearer ${accessToken}` },
   })
 
@@ -105,7 +107,7 @@ export async function getPlaylistMeta(
 ): Promise<{ name: string; owner: string; trackCount: number }> {
   const url = new URL(`https://api.spotify.com/v1/playlists/${playlistId}`)
   url.searchParams.set('fields', 'name,owner(display_name,id),tracks(total)')
-  const res = await fetch(url.toString(), {
+  const res = await spotifyFetch(url.toString(), {
     headers: { Authorization: `Bearer ${accessToken}` },
   })
   if (!res.ok) throw new SpotifyApiError(res.status, await res.text())
@@ -122,7 +124,7 @@ export async function getPlaylistTracks(playlistId: string, accessToken: string)
   url.searchParams.set('limit', '100')
   url.searchParams.set('fields', 'items(track(id,name,artists,album(images),duration_ms))')
 
-  const res = await fetch(url.toString(), {
+  const res = await spotifyFetch(url.toString(), {
     headers: { Authorization: `Bearer ${accessToken}` },
   })
 

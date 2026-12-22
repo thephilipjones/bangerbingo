@@ -153,6 +153,54 @@ describe('refresh module', () => {
     })
   })
 
+  describe('when Spotify cannot be reached', () => {
+    async function runOutage(mock: typeof fetch) {
+      global.fetch = mock
+      const promise = refreshWithRetry(TEST_USER)
+      await vi.advanceTimersByTimeAsync(7_000) // 1s + 2s + 4s of backoff
+      await promise
+    }
+
+    it.each([
+      ['network error', () => vi.fn().mockRejectedValue(new TypeError('fetch failed'))],
+      ['Spotify 503', () => vi.fn().mockResolvedValue({ ok: false, status: 503 } as Response)],
+    ])('%s: does not ask the host to sign in again, and the scheduler recovers', async (_name, makeMock) => {
+      seedHost({ token_expires_at: Date.now() + 4 * 60_000 })
+      const degradedSpy = vi.fn()
+      authEvents.on('degraded', degradedSpy)
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      await runOutage(makeMock() as unknown as typeof fetch)
+      expect(global.fetch).toHaveBeenCalledTimes(4)
+      expect(isHostDegraded(TEST_USER)).toBe(false)
+      expect(degradedSpy).not.toHaveBeenCalled()
+
+      mockSpotifyRefreshSuccess()
+      const interval = startRefreshScheduler()
+      await vi.advanceTimersByTimeAsync(60_000)
+      clearInterval(interval)
+      expect(getHostById(TEST_USER)!.access_token).toBe('new_access_token')
+      authEvents.off('degraded', degradedSpy)
+    })
+
+    it('withFreshToken never hands out an expired token', async () => {
+      const { withFreshToken } = await import('../auth.ts')
+      seedHost({ token_expires_at: Date.now() - 1 })
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      global.fetch = vi.fn().mockRejectedValue(new TypeError('fetch failed'))
+      const result = withFreshToken(getHostById(TEST_USER)!)
+      await vi.advanceTimersByTimeAsync(7_000)
+      expect(await result).toBeNull()
+    })
+
+    it('overlapping refreshes share one request', async () => {
+      seedHost()
+      mockSpotifyRefreshSuccess()
+      await Promise.all([refreshWithRetry(TEST_USER), refreshWithRetry(TEST_USER)])
+      expect(global.fetch).toHaveBeenCalledTimes(1)
+    })
+  })
+
   describe('clearDegradedState', () => {
     it('removes host from degraded set', async () => {
       seedHost()

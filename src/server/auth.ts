@@ -5,6 +5,7 @@ import crypto from 'node:crypto'
 import { config } from './config.ts'
 import { upsertHost, getHostById, clearHostTokens, type Host } from './db.ts'
 import { authEvents, clearDegradedState, refreshWithRetry, isHostDegraded } from './refresh.ts'
+import { spotifyFetch } from './spotifyFetch.ts'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -45,7 +46,11 @@ export async function withFreshToken(host: Host): Promise<Host | null> {
   if (host.token_expires_at - Date.now() >= 60_000) return host
   await refreshWithRetry(host.user_id)
   if (isHostDegraded(host.user_id)) return null
-  return getHostById(host.user_id) ?? null
+  // A refresh that failed on the network leaves the host un-degraded, so the
+  // stored token may already be dead. Don't hand that out as fresh.
+  const current = getHostById(host.user_id)
+  if (!current || current.token_expires_at <= Date.now()) return null
+  return current
 }
 
 // ── PKCE helpers ───────────────────────────────────────────────────────────
@@ -128,7 +133,7 @@ authRouter.get('/callback', async (ctx) => {
   }
 
   // Exchange code for tokens
-  const tokenRes = await fetch('https://accounts.spotify.com/api/token', {
+  const tokenRes = await spotifyFetch('https://accounts.spotify.com/api/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -152,7 +157,7 @@ authRouter.get('/callback', async (ctx) => {
   }
 
   // Fetch user identity
-  const meRes = await fetch('https://api.spotify.com/v1/me', {
+  const meRes = await spotifyFetch('https://api.spotify.com/v1/me', {
     headers: { Authorization: `Bearer ${tokens.access_token}` },
   })
 

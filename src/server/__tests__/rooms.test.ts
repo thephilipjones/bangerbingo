@@ -1606,6 +1606,156 @@ describe('Story 12-4 Track B — defensive first-song pause', () => {
   })
 })
 
+// ── Spotify unreachable (#5) ───────────────────────────────────────────────
+
+describe('Spotify unreachable', () => {
+  const PAUSE = '/me/player/pause'
+  const PLAY = '/me/player/play'
+  let down: boolean
+  let calls: { url: string; body: { uris?: string[]; position_ms?: number }; ok: boolean }[]
+  let round: RoundState
+  let sent: { type: string; action?: string }[]
+
+  beforeEach(async () => {
+    initDb(':memory:')
+    roomSockets.clear()
+    vi.useFakeTimers()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    down = true
+    calls = []
+    sent = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      calls.push({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')), ok: !down })
+      if (down) throw new TypeError('fetch failed')
+      return new Response(null, { status: 204 })
+    })
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'laptop'
+    roomState.host = { readyState: 1, send: (m: string) => sent.push(JSON.parse(m)) } as unknown as WebSocket
+    round = seedActiveRound()
+    round.currentSongIndex = 3
+    round.clipStartedAt = Date.now()
+  })
+
+  afterEach(() => {
+    roomSockets.clear()
+    vi.clearAllTimers()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  const post = (action: string, cookie = sessionCookie()) =>
+    makeApp().request(`/api/rooms/ABCD/round/${action}`, { method: 'POST', headers: { Cookie: cookie } })
+  const to = (path: string) => calls.filter((c) => c.url.includes(path))
+  const failures = () => sent.filter((m) => m.type === 'host:playback-failed')
+
+  it('retries a pause that failed on the network, without bothering the host', async () => {
+    await post('pause')
+    down = false
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(to(PAUSE).map((c) => c.ok)).toEqual([false, true])
+    expect(failures()).toEqual([])
+  })
+
+  it('drops a pending pause once the host has resumed', async () => {
+    await post('pause')
+    await post('play')
+    down = false
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(to(PAUSE)).toHaveLength(1)
+    expect(to(PLAY).at(-1)!.ok).toBe(true)
+    expect(failures()).toEqual([])
+  })
+
+  it('drops a pending play once the host has skipped on', async () => {
+    await post('next')
+    await post('next')
+    down = false
+    await vi.advanceTimersByTimeAsync(20_000)
+    const landed = to(PLAY).filter((c) => c.ok)
+    expect(landed.map((c) => c.body.uris)).toEqual([[`spotify:track:${round.playlist[5].id}`]])
+  })
+
+  it('drops a pending play when the round ends', async () => {
+    await post('next')
+    await vi.advanceTimersByTimeAsync(0)
+    const before = to(PLAY).length
+    round.active = false
+    down = false
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(to(PLAY)).toHaveLength(before)
+    expect(failures()).toEqual([])
+  })
+
+  it('joins the song where the clip timer has got to when a play lands late', async () => {
+    await post('next')
+    await vi.advanceTimersByTimeAsync(600) // second attempt, 500ms in, also fails
+    down = false
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(to(PLAY).map((c) => c.body.position_ms)).toEqual([60_000, 60_500, 61_500])
+  })
+
+  it('sends a retried play to the device the host has since picked', async () => {
+    await post('next')
+    await vi.advanceTimersByTimeAsync(0)
+    roomSockets.get('ABCD')!.activeDeviceId = 'speaker'
+    down = false
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(to(PLAY).at(-1)!.url).toContain('device_id=speaker')
+  })
+
+  it('tells the host after the last attempt, and only then', async () => {
+    await post('pause')
+    await vi.advanceTimersByTimeAsync(3_400)
+    expect(failures()).toEqual([])
+    await vi.advanceTimersByTimeAsync(200)
+    expect(to(PAUSE)).toHaveLength(4)
+    expect(failures()).toEqual([{ type: 'host:playback-failed', action: 'pause' }])
+  })
+
+  it('gives up on a stalled connection within the budget', async () => {
+    vi.mocked(globalThis.fetch).mockImplementation((url) => {
+      calls.push({ url: String(url), body: {}, ok: false })
+      return new Promise((_, reject) => setTimeout(() => reject(new DOMException('timed out', 'TimeoutError')), 5_000))
+    })
+    await post('pause')
+    await vi.advanceTimersByTimeAsync(10_600)
+    expect(to(PAUSE)).toHaveLength(2)
+    expect(failures()).toHaveLength(1)
+  })
+
+  it('sync re-sends pause when the round is paused', async () => {
+    round.paused = true
+    down = false
+    expect((await post('sync')).status).toBe(200)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].url).toContain(PAUSE)
+  })
+
+  it('sync plays the current track at the clip timer position', async () => {
+    down = false
+    await vi.advanceTimersByTimeAsync(7_000)
+    expect((await post('sync')).status).toBe(200)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].body).toEqual({ uris: [`spotify:track:${round.playlist[3].id}`], position_ms: 67_000 })
+  })
+
+  it('sync is host-only and needs a started round', async () => {
+    seedHost('host_2')
+    expect((await post('sync', sessionCookie('host_2'))).status).toBe(403)
+    round.currentSongIndex = -1
+    expect((await post('sync')).status).toBe(400)
+    round.active = false
+    expect((await post('sync')).status).toBe(404)
+  })
+})
+
 // ── POST /api/rooms/:code/round/pause ─────────────────────────────────────
 
 describe('POST /api/rooms/:code/round/pause', () => {

@@ -99,6 +99,8 @@ export interface RoomState {
   // adopted. Gates SDK auto-registration from stealing playback back into the
   // browser. See shouldAdoptSdkDevice in rooms.ts.
   deviceExplicit?: boolean
+  // Cancels the play/pause still being sent or retried. Not persisted.
+  playbackCommand?: AbortController
   sessionStats: SessionStats
   // Casual Mode (Story 8-4; Story 9-2 persists across rounds): not persisted —
   // resets between sessions. Only changes via explicit player or host action.

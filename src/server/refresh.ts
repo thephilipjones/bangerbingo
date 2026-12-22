@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { config } from './config.ts'
+import { spotifyFetch } from './spotifyFetch.ts'
 import { getHostById, getAllHosts, updateHostTokens } from './db.ts'
 
 // ── Degraded state ─────────────────────────────────────────────────────────
@@ -20,12 +21,16 @@ export const authEvents = new EventEmitter()
 
 // ── Core refresh logic ─────────────────────────────────────────────────────
 
+// The refresh failed for a reason that says nothing about the host's login:
+// no network, a timeout, or Spotify being unwell. Worth trying again later.
+class TransientRefreshError extends Error {}
+
 export async function refreshTokenForHost(userId: string): Promise<void> {
   const host = getHostById(userId)
   if (!host) throw new Error(`Host not found: ${userId}`)
   if (!host.refresh_token) throw new Error(`Host ${userId} has no refresh token`)
 
-  const res = await fetch('https://accounts.spotify.com/api/token', {
+  const res = await spotifyFetch('https://accounts.spotify.com/api/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -33,9 +38,15 @@ export async function refreshTokenForHost(userId: string): Promise<void> {
       refresh_token: host.refresh_token,
       client_id: config.spotifyClientId,
     }),
+  }).catch((err: unknown) => {
+    throw new TransientRefreshError('Could not reach Spotify to refresh the token', { cause: err })
   })
 
-  if (!res.ok) throw new Error(`Spotify token refresh failed: ${res.status}`)
+  if (!res.ok) {
+    const message = `Spotify token refresh failed: ${res.status}`
+    if (res.status >= 500 || res.status === 408 || res.status === 429) throw new TransientRefreshError(message)
+    throw new Error(message)
+  }
 
   const data = await res.json() as {
     access_token: string
@@ -76,10 +87,28 @@ async function retryWithBackoff(
   }
 }
 
-export async function refreshWithRetry(userId: string): Promise<void> {
+// Spotify can rotate the refresh token on use, so two overlapping refreshes for
+// one host risk the loser presenting a dead token. Callers share the live one.
+const inFlight = new Map<string, Promise<void>>()
+
+export function refreshWithRetry(userId: string): Promise<void> {
+  const existing = inFlight.get(userId)
+  if (existing) return existing
+  const run = runRefresh(userId).finally(() => inFlight.delete(userId))
+  inFlight.set(userId, run)
+  return run
+}
+
+async function runRefresh(userId: string): Promise<void> {
   try {
     await retryWithBackoff(() => refreshTokenForHost(userId), 3, 1000)
-  } catch {
+  } catch (err) {
+    // Degraded means "sign in again", and the scheduler stops trying. Only a
+    // refusal from Spotify earns that; after an outage the next tick recovers.
+    if (err instanceof TransientRefreshError) {
+      console.warn(`[refresh] ${err.message} — will retry`, err.cause ?? '')
+      return
+    }
     degradedHosts.add(userId)
     authEvents.emit('degraded', userId)
   }

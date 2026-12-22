@@ -60,7 +60,7 @@ describe('GET /api/auth/status', () => {
 
     // Mark host degraded via refreshWithRetry exhausting all retries
     global.fetch = vi.fn()
-      .mockResolvedValue({ ok: false, status: 500 } as Response)
+      .mockResolvedValue({ ok: false, status: 400 } as Response)
 
     const promise = refreshWithRetry('status_test_user')
     await vi.advanceTimersByTimeAsync(1000)

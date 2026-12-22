@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte'
   import BingoCard from '../components/BingoCard.svelte'
+  import PlaybackFailedBanner from '../components/PlaybackFailedBanner.svelte'
   import SdkFailureBanner from '../components/SdkFailureBanner.svelte'
   import GameOverView from '../components/GameOverView.svelte'
   import SongHistoryDrawer from '../components/SongHistoryDrawer.svelte'
@@ -33,6 +34,9 @@
   let isPlaying = $state(false)
   let wsState = $state<WsState>('connecting')
   let sdkReady = $state(false)
+  let playbackFailed = $state<'play' | 'pause' | null>(null)
+  // Each of these supersedes the command that failed, so its banner is stale.
+  const PLAYBACK_MOVED_ON = new Set(['song:start', 'song:pause', 'round:start', 'round:win', 'round:end', 'session:end'])
   let sdkFailed = $state(false)
   let currentTrackId = $state<string | null>(null)
   let hostName = $state<string | null>(null)
@@ -253,6 +257,16 @@
       return
     }
     action()
+  }
+
+  // The server ran out of retries reaching Spotify. Ask it to try again; if that
+  // fails too it sends another host:playback-failed.
+  function handlePlaybackRetry() {
+    const failed = playbackFailed
+    playbackFailed = null
+    fetch(`/api/rooms/${code}/round/sync`, { method: 'POST' })
+      .then(res => { if (!res.ok) playbackFailed = failed })
+      .catch(() => { playbackFailed = failed })
   }
 
   function handleOpenDevicePicker(source: 'chip' | 'settings' | 'banner' = 'chip') {
@@ -547,6 +561,7 @@
         // Capture before processWsMessage sets winData — guards audio replay in Story 13-6.
         const isWinReplay = data.type === 'round:win' && game.winData !== null
         game.processWsMessage(data)
+        if (PLAYBACK_MOVED_ON.has(data.type as string)) playbackFailed = null
         if (data.type === 'round:win' && !isWinReplay) {
           try { playWinAudio(game.audioPreset) } catch (e) { if (!(e instanceof DOMException && e.name === 'NotAllowedError')) throw e }
         } else if (data.type === 'round:start') {
@@ -629,6 +644,8 @@
           // Gate with sdkReconnecting so a click during the reinit window is
           // captured as pendingPlayAction rather than hitting a stale SDK.
           beginSdkReconnect()
+        } else if (data.type === 'host:playback-failed') {
+          playbackFailed = data.action === 'pause' ? 'pause' : 'play'
         } else if (data.type === 'host:info' && typeof data.message === 'string') {
           if (hostMessageTimer) clearTimeout(hostMessageTimer)
           hostMessage = data.message
@@ -709,6 +726,10 @@
 
 {#if playbackError}
   <div class="error-banner" role="alert">Playback control failed — check Spotify is active.</div>
+{/if}
+
+{#if playbackFailed}
+  <PlaybackFailedBanner action={playbackFailed} onRetry={handlePlaybackRetry} />
 {/if}
 
 {#if hostMessage}

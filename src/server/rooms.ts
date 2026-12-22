@@ -6,6 +6,7 @@ import { requireAuth, withFreshToken, type AuthEnv } from './auth.ts'
 import { roomSockets, broadcast, destroyRoom, persistRoomState, CLAIM_PENDING_SENTINEL, type RoundConfig, type ClipDuration, type TitleRevealDelay, type AudioPreset, type RoundState, type RoomState, type SongHistoryEntry } from './ws.ts'
 import { getPlaylistTracks, SpotifyApiError, type Track } from './music/spotify.ts'
 import { refreshWithRetry } from './refresh.ts'
+import { spotifyFetch } from './spotifyFetch.ts'
 import { buildPool, generateCards } from './game/cards.ts'
 
 // ── Win detection ─────────────────────────────────────────────────────────
@@ -43,80 +44,179 @@ function sendHostInfo(roomState: RoomState, message: string, autoDismissMs = 600
   } catch { /* ignore broken socket */ }
 }
 
+// Tells the host that Spotify never got a command, so what they hear may not
+// match the screen. The client offers a retry, which lands on /round/sync.
+function sendPlaybackFailed(roomState: RoomState, action: 'play' | 'pause'): void {
+  const host = roomState.host
+  if (!host || host.readyState !== WebSocket.OPEN) return
+  try {
+    host.send(JSON.stringify({ type: 'host:playback-failed', action }))
+  } catch { /* ignore broken socket */ }
+}
+
+// Only the newest play/pause matters. Starting one cancels whatever the last one
+// still had in flight or waiting to retry, so a late pause can't silence a song
+// the host has since resumed or skipped to.
+function beginPlaybackCommand(roomState: RoomState): AbortSignal {
+  roomState.playbackCommand?.abort()
+  roomState.playbackCommand = new AbortController()
+  return roomState.playbackCommand.signal
+}
+
+const PLAYBACK_TIMEOUT_MS = 5_000
+const PLAYBACK_RETRY_DELAYS_MS = [500, 1_000, 2_000]
+const PLAYBACK_RETRY_BUDGET_MS = 10_000 // no new attempt after this; clips can be as short as 20s
+
+// `delayedMs` is 0 on the first attempt, then how late this attempt is running.
+type PlaybackRequestBuilder = (deviceId: string, accessToken: string, delayedMs: number) => { url: string; init: RequestInit }
+
+interface PlaybackCommand {
+  signal: AbortSignal
+  buildRequest: PlaybackRequestBuilder
+  retryBuildRequest?: PlaybackRequestBuilder // used after a 404 reactivation
+  bestEffort?: boolean // one attempt, and no message to the host
+}
+
 // Shared Spotify Web API caller for device-scoped PUTs (play, pause).
-// Handles 401 → refresh, and 404 → transfer-playback reactivation + single retry.
+// Handles 401 → refresh, 404 → transfer-playback reactivation + single retry, and
+// network failure → short backoff, then telling the host.
 // Spotify drops dormant Web Playback SDK devices from the active-devices list; a
 // transfer-playback PUT /me/player wakes the stored device_id without any client work.
 async function callSpotifyOnDevice(
   roomCode: string,
   roomState: RoomState,
   label: 'play' | 'pause',
-  buildRequest: (deviceId: string, accessToken: string) => { url: string; init: RequestInit },
-  retryBuildRequest?: (deviceId: string, accessToken: string) => { url: string; init: RequestInit },
+  { signal, buildRequest, retryBuildRequest, bestEffort = false }: PlaybackCommand,
 ): Promise<void> {
-  const activeDevice = roomState.activeDeviceId
-  if (!activeDevice) return
-  const sdkHost = getHostById(roomState.hostUserId)
-  if (!sdkHost?.access_token) {
+  const originalDevice = roomState.activeDeviceId
+  if (!originalDevice || signal.aborted) return
+  const round = roomState.currentRound
+  const startedAt = Date.now()
+
+  // A newer command aborts `signal`; these are the endings that issue no command.
+  const stillWanted = (): boolean =>
+    !signal.aborted
+    && roomSockets.get(roomCode) === roomState
+    && (label === 'pause' || (roomState.currentRound === round && round?.active === true))
+
+  for (let attempt = 0; ; attempt++) {
+    // Play follows the host to a device picked mid-retry. Pause stays on the
+    // device that was playing when they pressed it.
+    const deviceId = label === 'play' ? roomState.activeDeviceId ?? originalDevice : originalDevice
+    const delayedMs = attempt === 0 ? 0 : Date.now() - startedAt
+    try {
+      await attemptOnDevice(roomCode, roomState, label, deviceId, delayedMs, signal, buildRequest, retryBuildRequest ?? buildRequest)
+      return
+    } catch (err) {
+      // Only a failed fetch throws: HTTP errors are handled in the attempt.
+      if (!stillWanted()) return
+      console.error(`[spotify:${label}] attempt ${attempt + 1} failed`, err)
+      if (bestEffort) return
+      const delay = PLAYBACK_RETRY_DELAYS_MS[attempt]
+      if (delay === undefined || Date.now() - startedAt + delay > PLAYBACK_RETRY_BUDGET_MS) {
+        console.error(`[spotify:${label}] code=${roomCode} gave up after ${attempt + 1} attempts`)
+        sendPlaybackFailed(roomState, label)
+        return
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay))
+      if (!stillWanted()) return
+    }
+  }
+}
+
+async function attemptOnDevice(
+  roomCode: string,
+  roomState: RoomState,
+  label: 'play' | 'pause',
+  deviceId: string,
+  delayedMs: number,
+  signal: AbortSignal,
+  buildRequest: PlaybackRequestBuilder,
+  retryBuildRequest: PlaybackRequestBuilder,
+): Promise<void> {
+  // Read per attempt: the token may have been refreshed while we waited.
+  const accessToken = getHostById(roomState.hostUserId)?.access_token
+  if (!accessToken) {
     console.warn(`[spotify:${label}] no access_token for host`, roomState.hostUserId)
     return
   }
-  const accessToken = sdkHost.access_token
 
-  const attempt = (builder = buildRequest): Promise<Response> => {
-    const { url, init } = builder(activeDevice, accessToken)
-    return fetch(url, init)
+  const send = (builder: PlaybackRequestBuilder): Promise<Response> => {
+    const { url, init } = builder(deviceId, accessToken, delayedMs)
+    return spotifyFetch(url, { ...init, signal }, PLAYBACK_TIMEOUT_MS)
   }
 
-  try {
-    let res = await attempt()
+  let res = await send(buildRequest)
 
-    if (res.status === 401) {
-      const body = await res.text().catch(() => '')
-      console.error(`[spotify:${label}] 401`, body)
-      refreshWithRetry(roomState.hostUserId).catch(() => {})
-      return
-    }
+  if (res.status === 401) {
+    const body = await res.text().catch(() => '')
+    console.error(`[spotify:${label}] 401`, body)
+    refreshWithRetry(roomState.hostUserId).catch(() => {})
+    return
+  }
 
-    if (res.status === 404) {
-      const body = await res.text().catch(() => '')
-      console.warn(`[spotify:${label}] 404 — attempting device reactivation`, body)
-      const transferRes = await fetch('https://api.spotify.com/v1/me/player', {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ device_ids: [activeDevice], play: false }),
-      })
-      if (!transferRes.ok) {
-        const transferBody = await transferRes.text().catch(() => '')
-        console.error(`[spotify:${label}] transfer failed ${transferRes.status}`, transferBody)
-        if (transferRes.status === 404) {
-          // Device is gone for good — drop the pin too so the reinitialised SDK
-          // (or the next pick) is free to take over routing.
-          roomState.activeDeviceId = undefined
-          roomState.deviceExplicit = false
-          broadcast(roomCode, { type: 'host:sdk-stale' })
-        }
-        return
-      }
-      res = await attempt(retryBuildRequest ?? buildRequest)
-      if (!res.ok) {
-        const retryBody = await res.text().catch(() => '')
-        console.error(`[spotify:${label}] retry ${res.status}`, retryBody)
+  if (res.status === 404) {
+    const body = await res.text().catch(() => '')
+    console.warn(`[spotify:${label}] 404 — attempting device reactivation`, body)
+    const transferRes = await spotifyFetch('https://api.spotify.com/v1/me/player', {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ device_ids: [deviceId], play: false }),
+      signal,
+    }, PLAYBACK_TIMEOUT_MS)
+    if (!transferRes.ok) {
+      const transferBody = await transferRes.text().catch(() => '')
+      console.error(`[spotify:${label}] transfer failed ${transferRes.status}`, transferBody)
+      if (transferRes.status === 404) {
+        // Device is gone for good — drop the pin too so the reinitialised SDK
+        // (or the next pick) is free to take over routing.
+        roomState.activeDeviceId = undefined
+        roomState.deviceExplicit = false
+        broadcast(roomCode, { type: 'host:sdk-stale' })
       }
       return
     }
-
+    res = await send(retryBuildRequest)
     if (!res.ok) {
-      const body = await res.text().catch(() => '')
-      console.error(`[spotify:${label}] ${res.status}`, body)
+      const retryBody = await res.text().catch(() => '')
+      console.error(`[spotify:${label}] retry ${res.status}`, retryBody)
     }
-  } catch (err) {
-    console.error(`[spotify:${label}]`, err)
+    return
+  }
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => '')
+    console.error(`[spotify:${label}] ${res.status}`, body)
   }
 }
+
+const pauseRequest: PlaybackRequestBuilder = (deviceId, token) => ({
+  url: `https://api.spotify.com/v1/me/player/pause?device_id=${encodeURIComponent(deviceId)}`,
+  init: { method: 'PUT', headers: { Authorization: `Bearer ${token}` } },
+})
+
+const resumeRequest: PlaybackRequestBuilder = (deviceId, token) => ({
+  url: `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`,
+  init: {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  },
+})
+
+// The clip timer runs from song:start whether or not Spotify has answered, so a
+// late attempt joins the song where the timer has got to.
+const playTrackRequest = (trackId: string, positionMs: number): PlaybackRequestBuilder => (deviceId, token, delayedMs) => ({
+  url: `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`,
+  init: {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ uris: [`spotify:track:${trackId}`], position_ms: positionMs + delayedMs }),
+  },
+})
 
 // Spotify — not Bangerbingo — is the authority on where the host is listening.
 // When the host moves playback in the Spotify app (or wakes a speaker that was
@@ -134,9 +234,9 @@ export async function adoptDeviceDrift(roomCode: string, roomState: RoomState): 
 
   let res: Response
   try {
-    res = await fetch('https://api.spotify.com/v1/me/player', {
+    res = await spotifyFetch('https://api.spotify.com/v1/me/player', {
       headers: { Authorization: `Bearer ${host.access_token}` },
-    })
+    }, 3_000) // play waits on this read
   } catch (err) {
     console.warn(`[spotify:drift] code=${roomCode} read failed —`, err)
     return
@@ -346,14 +446,8 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   // Resume-from-pause omits `uris` so Spotify resumes at the current position rather than restarting.
   // The retryBuildRequest fallback (used after 404 device-reactivation) always includes uris+position_ms
   // because a dormant device loses its playback context and needs a full restart to produce audio.
-  const startBuildRequest = (deviceId: string, token: string) => ({
-    url: `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`,
-    init: {
-      method: 'PUT' as const,
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uris: [`spotify:track:${track.id}`], position_ms: startOffsetMs }),
-    },
-  })
+  const startRequest = playTrackRequest(track.id, startOffsetMs)
+  const signal = beginPlaybackCommand(roomState)
 
   console.log('[spotify:play]', {
     code: roomCode,
@@ -371,29 +465,15 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
     if (isTrackChange) await adoptDeviceDrift(roomCode, roomState)
 
     if (needsDefensivePause) {
-      await callSpotifyOnDevice(roomCode, roomState, 'pause', (deviceId, token) => ({
-        url: `https://api.spotify.com/v1/me/player/pause?device_id=${encodeURIComponent(deviceId)}`,
-        init: {
-          method: 'PUT' as const,
-          headers: { Authorization: `Bearer ${token}` },
-        },
-      })).catch(() => {})
+      await callSpotifyOnDevice(roomCode, roomState, 'pause', { signal, buildRequest: pauseRequest, bestEffort: true })
     }
 
-    await callSpotifyOnDevice(roomCode, roomState, 'play',
-      isTrackChange
-        ? startBuildRequest
-        : (deviceId, token) => ({
-            url: `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`,
-            init: {
-              method: 'PUT' as const,
-              headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-              body: JSON.stringify({}),
-            },
-          }),
-      startBuildRequest,
-    ).catch(() => {})
-  })()
+    await callSpotifyOnDevice(roomCode, roomState, 'play', {
+      signal,
+      buildRequest: isTrackChange ? startRequest : resumeRequest,
+      retryBuildRequest: startRequest,
+    })
+  })().catch((err) => console.error('[spotify:play]', err))
 
   // P4: capture roundNumber so stale timers from a previous round don't fire against a new one
   const capturedRoundNumber = round.roundNumber
@@ -774,13 +854,38 @@ roomsRouter.post('/rooms/:code/round/pause', requireAuth, (ctx) => {
   broadcast(code, { type: 'song:pause', songIndex: round.currentSongIndex })
 
   // Fire-and-forget Spotify pause via Web API (AC 6)
-  callSpotifyOnDevice(code, roomState!, 'pause', (deviceId, token) => ({
-    url: `https://api.spotify.com/v1/me/player/pause?device_id=${encodeURIComponent(deviceId)}`,
-    init: {
-      method: 'PUT',
-      headers: { Authorization: `Bearer ${token}` },
-    },
-  })).catch(() => {})
+  void callSpotifyOnDevice(code, roomState!, 'pause', { signal: beginPlaybackCommand(roomState!), buildRequest: pauseRequest })
+
+  return ctx.json({})
+})
+
+// Makes Spotify match the game again after host:playback-failed. Sends whatever
+// the round's state now calls for, not the command that originally failed.
+roomsRouter.post('/rooms/:code/round/sync', requireAuth, (ctx) => {
+  const host = ctx.var.host
+  const code = ctx.req.param('code')
+
+  const room = getRoomByCode(code)
+  if (!room) return ctx.json({ message: 'Room not found' }, 404)
+  if (room.host_user_id !== host.user_id) return ctx.json({ message: 'Forbidden' }, 403)
+
+  const roomState = roomSockets.get(code)
+  const round = roomState?.currentRound
+  if (!round?.active) return ctx.json({ message: 'No active round' }, 404)
+  if (round.currentSongIndex === -1) return ctx.json({ message: 'Round not started' }, 400)
+
+  const signal = beginPlaybackCommand(roomState!)
+  if (round.paused) {
+    void callSpotifyOnDevice(code, roomState!, 'pause', { signal, buildRequest: pauseRequest })
+  } else {
+    // Name the track: Spotify may still be on the previous song.
+    const startOffsetMs = round.config.clipDuration === 'full' ? 0 : SEEK_POSITION_MS
+    const elapsedMs = round.clipStartedAt === undefined ? 0 : Date.now() - round.clipStartedAt
+    void callSpotifyOnDevice(code, roomState!, 'play', {
+      signal,
+      buildRequest: playTrackRequest(round.playlist[round.currentSongIndex].id, startOffsetMs + elapsedMs),
+    })
+  }
 
   return ctx.json({})
 })
@@ -906,7 +1011,7 @@ roomsRouter.get('/rooms/:code/player/devices', requireAuth, async (ctx) => {
 
   let res: Response
   try {
-    res = await fetch('https://api.spotify.com/v1/me/player/devices', {
+    res = await spotifyFetch('https://api.spotify.com/v1/me/player/devices', {
       headers: { Authorization: `Bearer ${freshHost.access_token}` },
     })
   } catch (err) {
@@ -962,7 +1067,7 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
 
   let res: Response
   try {
-    res = await fetch('https://api.spotify.com/v1/me/player', {
+    res = await spotifyFetch('https://api.spotify.com/v1/me/player', {
       headers: { Authorization: `Bearer ${freshHost.access_token}` },
     })
   } catch (err) {
@@ -1140,7 +1245,7 @@ async function reissueExpectedTrack(
   const deviceId = roomState.activeDeviceId
   if (!deviceId) return false
   try {
-    const res = await fetch(`https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`, {
+    const res = await spotifyFetch(`https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`, {
       method: 'PUT',
       headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ uris: [`spotify:track:${trackId}`], position_ms: positionMs }),

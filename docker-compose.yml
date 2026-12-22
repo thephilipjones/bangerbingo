@@ -3,6 +3,12 @@ services:
     build: .
     # No host ports — Caddy proxies to app:3000 on the internal Docker network
     env_file: .env
+    # Not the host's resolver: that is a single LAN server which stops answering
+    # for minutes at a time, cutting the app off from Spotify mid-game (#5).
+    # Service names still resolve through Docker.
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     environment:
       - DB_PATH=/data/bangerbingo.db
     volumes:
