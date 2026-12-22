@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(scripts/ship status)",
+      "Bash(./scripts/ship status)"
+    ],
+    "ask": [
+      "Bash(*scripts/ship staging*)",
+      "Bash(*scripts/ship prod*)",
+      "Bash(git push)",
+      "Bash(git push origin)",
+      "Bash(git *push *main*)",
+      "Bash(git *push *HEAD*)",
+      "Bash(git *push *prod-*)",
+      "Bash(git *push *--tags*)",
+      "Bash(git *push *--follow-tags*)",
+      "Bash(git *push *--force*)",
+      "Bash(git *push *-f *)",
+      "Bash(git *push *--all*)",
+      "Bash(git *push *--mirror*)",
+      "Bash(git *push *--delete*)",
+      "Bash(git *push *github*)"
+    ]
+  }
+}

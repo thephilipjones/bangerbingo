@@ -228,14 +228,12 @@ There are no long-lived `develop`, `staging`, or `release` branches. Staging dep
 Tags **must** match the format `prod-YYYY-MM-DD-NN` exactly — the deploy workflow validates this and will reject anything that doesn't conform.
 
 ```sh
-# First release of the day
-git tag prod-2026-04-13-01
-git push origin prod-2026-04-13-01
-
-# Second release same day
-git tag prod-2026-04-13-02
-git push origin prod-2026-04-13-02
+scripts/ship status           # what runs where, and what is waiting
+scripts/ship staging          # test HEAD, push it to main, watch the staging deploy
+scripts/ship prod <commit>    # tag the commit staging runs, watch the production deploy
 ```
+
+The workflow refuses a tag whose commit never deployed successfully to staging. To roll back, tag an older released commit by hand (`git tag prod-YYYY-MM-DD-NN <commit>`) and push the tag.
 
 `NN` is a zero-padded two-digit sequence. The deploy workflow also accepts manual dispatch with a tag input — use the same format.
 

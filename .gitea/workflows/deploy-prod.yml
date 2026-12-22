@@ -55,6 +55,21 @@ jobs:
             exit 1
           fi
 
+      # Production only gets commits that already deployed to staging. Checked here as well as in scripts/ship, so a tag
+      # pushed by hand is held to the same rule. An older release passes too, which keeps rollbacks possible.
+      - name: Require a successful staging deploy
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsS -m 20 --retry 3 -H "Authorization: token $TOKEN" "$API/commits/$TAG/status" > status.json
+          if ! jq -e 'any(.statuses[]?; (.context | startswith("Deploy Staging / deploy")) and .status == "success")' status.json; then
+            echo "$TAG has no successful staging deploy; refusing to release it"
+            exit 1
+          fi
+
       - name: Deploy to production
         uses: appleboy/ssh-action@v1
         with:

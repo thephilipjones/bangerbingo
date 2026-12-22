@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Ship to staging or production, with the checks a release needs. Both wait for the deploy and report the result.
+#
+#   scripts/ship status            what staging and production run, and what is waiting (changes nothing)
+#   scripts/ship staging           test this branch's HEAD, push it to main, watch the staging deploy
+#   scripts/ship prod <commit>     tag the commit staging is running, watch the production deploy
+#
+# `staging` and `prod` need Philip's approval: .claude/settings.json makes Claude Code ask, in every permission mode.
+# Safe to run again after a timeout: it picks up the deploy already in progress.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+STAGING_URL=${SHIP_STAGING_URL:-https://pre.bangerbingo.net}
+PROD_URL=${SHIP_PROD_URL:-https://bangerbingo.net}
+WAIT=${SHIP_WAIT_SECONDS:-480}
+
+die() { echo "ship: $*" >&2; exit 1; }
+short() { git rev-parse --short "$1"; }
+
+load_node() {
+  export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+  # shellcheck disable=SC1091
+  if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; nvm use >/dev/null || die "run 'nvm install' first"; fi
+  command -v node >/dev/null || die "node not found"
+}
+
+# Gitea's API over the tailnet. The public hostname sits behind Authelia, so take the address from the SSH alias.
+api() {
+  local base=${SHIP_API:-}
+  [ -n "$base" ] || base="http://$(ssh -G gitea 2>/dev/null | awk '/^hostname /{print $2}'):12080/api/v1/repos/philip/bangerbingo"
+  curl -fsS -m 15 "$base/$1"
+}
+
+# deploy_state <commit> <workflow name>: success | pending | failure | error | none
+deploy_state() {
+  api "commits/$1/status" | node -e '
+    const s = JSON.parse(require("fs").readFileSync(0, "utf8")).statuses || []
+    const own = s.filter((x) => x.context.startsWith(process.argv[1] + " / "))
+    const bad = own.find((x) => ["failure", "error"].includes(x.status))
+    const deploy = own.find((x) => x.context.startsWith(process.argv[1] + " / deploy"))
+    console.log(bad ? bad.status : deploy ? deploy.status : own.length ? "pending" : "none")' "$2"
+}
+
+healthy() { curl -fsS -m 10 "$1/healthz" 2>/dev/null | grep -q '"ok":true'; }
+
+# watch <commit> <workflow name> <url>
+watch() {
+  local state='' end=$((SECONDS + WAIT))
+  echo "Watching \"$2\" for $(short "$1")..."
+  while [ $SECONDS -lt $end ]; do
+    state=$(deploy_state "$1" "$2" || echo unreachable)
+    case $state in
+      success)
+        healthy "$3" || die "the deploy passed but $3/healthz is not ok"
+        echo "Live and healthy: $3 ($(short "$1"))"
+        return ;;
+      failure | error)
+        die "\"$2\" failed. Log: https://git.philipjones.app/philip/bangerbingo/actions" ;;
+    esac
+    sleep 5
+  done
+  die "still '$state' after ${WAIT}s. Run the same command again to keep watching."
+}
+
+fetch() { git fetch --quiet --tags origin '+refs/heads/main:refs/remotes/origin/main' || die "cannot fetch from origin"; }
+last_prod() { git tag --list 'prod-[0-9]*' --sort=-version:refname | head -1; }
+
+status() {
+  fetch; load_node
+  local prod; prod=$(last_prod)
+  echo "main:       $(git log -1 --format='%h %s' origin/main)"
+  echo "staging:    $(deploy_state "$(git rev-parse origin/main)" 'Deploy Staging')"
+  echo "production: ${prod:-never released}${prod:+ ($(short "$prod^{commit}"), $(deploy_state "$prod" 'Deploy Production'))}"
+  echo "On main, not in production:"
+  git log --oneline "${prod:+$prod..}origin/main" | sed 's/^/  /'
+  echo "On this branch, not on main:"
+  git log --oneline origin/main..HEAD | sed 's/^/  /'
+}
+
+staging() {
+  [ -z "$(git status --porcelain)" ] || die "uncommitted changes; commit or stash them first"
+  fetch
+  local sha; sha=$(git rev-parse HEAD)
+  git merge-base --is-ancestor origin/main "$sha" || die "main has moved on; rebase onto origin/main first"
+  load_node
+  if [ "$sha" != "$(git rev-parse origin/main)" ]; then
+    echo "Shipping to staging:"; git log --oneline origin/main.."$sha" | sed 's/^/  /'
+    [ -d node_modules ] || npm ci
+    npm run lint && npm test && npm run build || die "checks failed; nothing was pushed"
+    [ -z "$(git status --porcelain)" ] || die "the checks changed tracked files; nothing was pushed"
+    git push origin "$sha:refs/heads/main" || die "push refused; nothing was deployed"
+  fi
+  watch "$sha" 'Deploy Staging' "$STAGING_URL"
+}
+
+prod() {
+  [ $# -eq 1 ] || die "usage: scripts/ship prod <commit> (see 'scripts/ship status')"
+  fetch; load_node
+  local sha prod today n tag
+  sha=$(git rev-parse --verify --quiet "$1^{commit}") || die "unknown commit: $1"
+  [ "$sha" = "$(git rev-parse origin/main)" ] || die "$1 is not what staging runs ($(short origin/main))"
+  [ "$(deploy_state "$sha" 'Deploy Staging')" = success ] || die "$(short "$sha") has not deployed successfully to staging"
+  healthy "$STAGING_URL" || die "staging is not healthy"
+  prod=$(last_prod)
+  if [ -n "$prod" ] && [ "$(git rev-parse "$prod^{commit}")" = "$sha" ]; then
+    echo "$(short "$sha") is already released as $prod"
+  else
+    echo "Shipping to production:"; git log --oneline "${prod:+$prod..}$sha" | sed 's/^/  /'
+    today=$(date +%Y-%m-%d)
+    n=$(git tag --list "prod-$today-*" | sed 's/.*-//' | sort -n | tail -1)
+    tag=$(printf 'prod-%s-%02d' "$today" $((10#${n:-0} + 1)))
+    git tag -a "$tag" -m "Release $tag" "$sha"
+    git push origin "refs/tags/$tag" || { git tag -d "$tag" >/dev/null; die "push refused; nothing was released"; }
+    echo "Tagged $tag"
+  fi
+  watch "$sha" 'Deploy Production' "$PROD_URL"
+}
+
+case ${1:-} in
+  status) status ;;
+  staging) staging ;;
+  prod) shift; prod "$@" ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

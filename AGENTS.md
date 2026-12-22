@@ -29,7 +29,12 @@ Lint, test and build must pass before work is called done; CI runs all three.
 
 - `origin` is Gitea (https://git.philipjones.app/philip/bangerbingo), the canonical host, over SSH via the `gitea` alias in `~/.ssh/config`. HTTPS git does not work: Authelia sits in front. `github` is the GitHub copy.
 - CI and deploys are Gitea Actions in `.gitea/workflows/`; GitHub does not run them.
-- A push to `main` on Gitea deploys staging. A `prod-YYYY-MM-DD-NN` tag deploys production. Do neither without being asked.
+- A push to `main` on Gitea deploys staging. A `prod-YYYY-MM-DD-NN` tag deploys production.
+- Push feature branches freely (`git push -u origin feat/<slug>`). Ship only when Philip asks, and only with `scripts/ship`, never by pushing `main` or a tag yourself:
+  - "ship to staging": commit, rebase onto `origin/main`, then `scripts/ship staging`. It tests, pushes and watches the deploy.
+  - "ship to prod": run `scripts/ship status`, then `scripts/ship prod <commit>` with the commit staging runs. "Works" from Philip means he tried staging.
+  - Each asks Philip for approval. Say in one or two lines what will ship first. Allow the command 10 minutes; if it times out, run it again. If it refuses or fails, report why and stop.
+  - In a harness that does not show an approval for these commands, ask in chat and wait for a yes.
 
 ## Planning documents
 

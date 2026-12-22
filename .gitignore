@@ -12,6 +12,7 @@ docker-compose.override.yml
 # committed so that every git worktree gets them.
 .claude/*
 !.claude/skills/
+!.claude/settings.json
 .gemini/
 __pycache__/
 
