@@ -1897,6 +1897,29 @@ describe('square:auto-marked', () => {
   })
 })
 
+// ── Guests who carry a host cookie ────────────────────────────────────────
+
+describe('guest join with a session cookie', () => {
+  it.each([
+    ['the room owner', 'host_1'],
+    ['another host', 'host_2'],
+  ])('joins as a guest while the host is connected, with the cookie of %s', async (_label, userId) => {
+    seedHost('host_1')
+    seedHost('host_2')
+    createRoom('AAAA', 'host_1')
+
+    const host = await connect('/ws?code=AAAA', { cookie: sessionCookie() })
+    await host.next('session:connect')
+
+    const guest = await connect('/ws?code=AAAA&name=Phone', { cookie: sessionCookie(userId) })
+    expect((await guest.next('session:connect')).role).toBe('guest')
+    expect((await host.next('player:joined')).name).toBe('Phone')
+
+    host.close()
+    guest.close()
+  })
+})
+
 // ── Guest join rate limit (Story 13-5) ───────────────────────────────────
 
 describe('Guest join rate limit', () => {

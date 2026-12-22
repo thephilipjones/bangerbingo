@@ -355,11 +355,15 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
   const cookies = parseCookies(req.headers.cookie)
   const sessionUserId = cookies['session'] ? verifySession(cookies['session']) : null
 
-  // Rate-limit guest joins (no valid session cookie) before allocating heartbeat
-  // resources, so blocked attempts don't leak ping intervals. IP comes from
-  // req.socket.remoteAddress so behind a reverse proxy every
-  // guest shares one budget. Telling them apart needs a trusted client-IP header.
-  if (!sessionUserId) {
+  // Guests always send ?name= and the host never does. The cookie alone doesn't
+  // make a host: a phone that once logged in must still be able to join as a guest.
+  const hostUserId = guestName === null ? sessionUserId : null
+
+  // Rate-limit guest joins before allocating heartbeat resources, so blocked
+  // attempts don't leak ping intervals. IP comes from req.socket.remoteAddress,
+  // so behind a reverse proxy every guest shares one budget. Telling them apart
+  // needs a trusted client-IP header.
+  if (!hostUserId) {
     const ip = req.socket.remoteAddress ?? 'unknown'
     if (!checkJoinRateLimit(ip)) {
       ws.close(4429, 'Too many requests')
@@ -378,10 +382,9 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
   })
   ws.on('close', () => { stopHeartbeat(ws) })
 
-  // A request with a session cookie is always the host path, regardless of ?name=
-  if (sessionUserId) {
+  if (hostUserId) {
     // ── Host path ──────────────────────────────────────────────────────────
-    const host = getHostById(sessionUserId)
+    const host = getHostById(hostUserId)
     if (!host) {
       ws.close(4001, 'unauthorized')
       return
@@ -393,14 +396,14 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
       return
     }
 
-    if (room.host_user_id !== sessionUserId) {
+    if (room.host_user_id !== hostUserId) {
       ws.close(4003, 'not your room')
       return
     }
 
     const wasInMap = roomSockets.has(code)
     if (!wasInMap) {
-      roomSockets.set(code, { host: null, hostUserId: sessionUserId, hostHasEverConnected: false, guests: new Map(), sessionStats: emptySessionStats(), playerCasualModes: new Map(), pendingClaims: new Set() })
+      roomSockets.set(code, { host: null, hostUserId, hostHasEverConnected: false, guests: new Map(), sessionStats: emptySessionStats(), playerCasualModes: new Map(), pendingClaims: new Set() })
     }
     const roomState = roomSockets.get(code)!
 
@@ -412,7 +415,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
 
     const isReconnect = wasInMap && roomState.host === null && roomState.hostHasEverConnected
     roomState.host = ws
-    roomState.hostUserId = sessionUserId
+    roomState.hostUserId = hostUserId
     roomState.hostHasEverConnected = true
 
     ws.send(JSON.stringify({
@@ -429,7 +432,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
     // initial load and for Game Over screen replay on reconnect — Story 13-1).
     const activeRound = roomState.currentRound
     if (activeRound?.active || activeRound?.ended) {
-      const hostCard = activeRound.cards.get(sessionUserId) ?? []
+      const hostCard = activeRound.cards.get(hostUserId) ?? []
       ws.send(JSON.stringify({
         ...activeRound.roundStartPayload,
         card: hostCard,
