@@ -3,11 +3,12 @@ import crypto from 'node:crypto'
 import WebSocket from 'ws'
 import { createRoom, getRoomsByHost, getRoomByCode, getHostById, getPlayedSongs, recordPlayedSongs, clearPlayedSongs, deleteRoom, setRoomHostName, deleteActiveRoom, clearHostTokens, type Room, type Host } from './db.ts'
 import { requireAuth, withFreshToken, type AuthEnv } from './auth.ts'
-import { roomSockets, broadcast, destroyRoom, persistRoomState, CLAIM_PENDING_SENTINEL, type RoundConfig, type ClipDuration, type TitleRevealDelay, type AudioPreset, type RoundState, type RoomState, type SongHistoryEntry } from './ws.ts'
+import { roomSockets, broadcast, destroyRoom, persistRoomState, CLAIM_PENDING_SENTINEL, type RoundConfig, type ClipDuration, type StartOffset, type TitleRevealDelay, type AudioPreset, type RoundState, type RoomState, type SongHistoryEntry } from './ws.ts'
 import { getPlaylistTracks, SpotifyApiError, type Track } from './music/spotify.ts'
 import { refreshWithRetry } from './refresh.ts'
 import { spotifyFetch } from './spotifyFetch.ts'
 import { buildPool, generateCards } from './game/cards.ts'
+import { clipWindow, DEFAULT_START_OFFSET, type ClipWindow } from './game/clip.ts'
 
 // ── Win detection ─────────────────────────────────────────────────────────
 
@@ -17,14 +18,12 @@ const WIN_LINES: number[][] = [
   [0,6,12,18,24], [4,8,12,16,20], // diagonals
 ]
 
-// ── Song scheduling constants and helpers ─────────────────────────────────
+// ── Song scheduling helpers ───────────────────────────────────────────────
 
-const SEEK_POSITION_MS = 60_000  // Fixed chorus-position offset for MVP (validated in Epic 2 spike)
-const FULL_MODE_TAIL_MS = 1_000  // advance this far before track end to pre-empt Spotify autoplay
-const DEFAULT_TRACK_DURATION_MS = 180_000  // fallback for rehydrated pre-13-9 snapshots whose playlist items predate Track.durationMs
-
-function trackDurationMs(track: Track): number {
-  return typeof track.durationMs === 'number' ? track.durationMs : DEFAULT_TRACK_DURATION_MS
+// The current song keeps the window it started with, so settings changed mid-song
+// wait for the next one.
+function currentClip(round: RoundState): ClipWindow {
+  return round.currentClip ?? clipWindow(round.config, round.playlist[round.currentSongIndex])
 }
 
 function clearRoundTimers(round: RoundState): void {
@@ -386,7 +385,6 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   if (songIndex < 0 || songIndex >= round.playlist.length) return
 
   const track = round.playlist[songIndex]
-  const startOffsetMs = round.config.clipDuration === 'full' ? 0 : SEEK_POSITION_MS
 
   clearRoundTimers(round)
 
@@ -417,8 +415,14 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   round.currentSongIndex = songIndex
   if (isTrackChange) {
     round.currentSongRevealed = round.config.titleRevealDelay === 0
+    round.currentClip = clipWindow(round.config, track)
   }
   round.paused = false
+  const clip = currentClip(round)
+  // Resuming plays out the rest of the clip rather than a whole new one, which
+  // could run past the end of the track.
+  const elapsedMs = isTrackChange ? 0 : round.clipElapsedMs ?? 0
+  round.clipElapsedMs = undefined
 
   broadcast(roomCode, {
     type: 'song:start',
@@ -426,13 +430,13 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
     title: track.title,
     artist: track.artist,
     albumArtUrl: track.albumArtUrl,
-    seekPositionMs: startOffsetMs,
+    seekPositionMs: clip.startMs,
     clipDuration: round.config.clipDuration,
     titleRevealDelay: round.config.titleRevealDelay,
     songIndex,
     roundNumber: round.roundNumber,
     currentSongRevealed: round.currentSongRevealed,
-    effectiveDurationMs: clipDurationMs(round.config.clipDuration, track),
+    effectiveDurationMs: clip.durationMs,
   })
 
   persistRoomState(roomCode)
@@ -446,7 +450,7 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   // Resume-from-pause omits `uris` so Spotify resumes at the current position rather than restarting.
   // The retryBuildRequest fallback (used after 404 device-reactivation) always includes uris+position_ms
   // because a dormant device loses its playback context and needs a full restart to produce audio.
-  const startRequest = playTrackRequest(track.id, startOffsetMs)
+  const startRequest = playTrackRequest(track.id, clip.startMs + elapsedMs)
   const signal = beginPlaybackCommand(roomState)
 
   console.log('[spotify:play]', {
@@ -486,14 +490,11 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
     }, round.config.titleRevealDelay * 1000)
   }
 
-  round.clipStartedAt = Date.now()
-  const effectiveMs = round.config.clipDuration === 'full'
-    ? Math.max(1_000, trackDurationMs(track) - FULL_MODE_TAIL_MS)
-    : (round.config.clipDuration as number) * 1000
+  round.clipStartedAt = Date.now() - elapsedMs
   round.timers.autoAdvance = setTimeout(() => {
     if (roomState.currentRound?.roundNumber !== capturedRoundNumber) return
     advanceToNext(roomCode, roomState)
-  }, effectiveMs)
+  }, clip.durationMs - elapsedMs)
 }
 
 // P2: returns true when playlist is exhausted so callers can reflect that in HTTP response
@@ -593,11 +594,15 @@ roomsRouter.delete('/rooms/:code', requireAuth, (ctx) => {
 // ── Round config ───────────────────────────────────────────────────────────
 
 const VALID_CLIP_DURATIONS: ClipDuration[] = [20, 30, 45, 60, 'full']
+const VALID_START_OFFSETS: StartOffset[] = [0, 15, 30, 60]
 const VALID_TITLE_REVEAL_DELAYS: TitleRevealDelay[] = [0, 5, 10, 15, null]
 const VALID_AUDIO_PRESETS: AudioPreset[] = ['hype', 'deadpan', 'minimal']
 
 function isValidClipDuration(v: unknown): v is ClipDuration {
   return (VALID_CLIP_DURATIONS as unknown[]).includes(v)
+}
+function isValidStartOffset(v: unknown): v is StartOffset {
+  return (VALID_START_OFFSETS as unknown[]).includes(v)
 }
 function isValidTitleRevealDelay(v: unknown): v is TitleRevealDelay {
   return (VALID_TITLE_REVEAL_DELAYS as unknown[]).includes(v)
@@ -661,6 +666,7 @@ async function startRound(
     roundNumber: config.roundNumber,
     playlist: pool,
     clipDuration: config.clipDuration,
+    startOffset: config.startOffset,
     titleRevealDelay: config.titleRevealDelay,
     audioPreset: config.audioPreset,
     allowCasualMode: config.allowCasualMode,
@@ -724,6 +730,7 @@ async function startContinuousRound(
   const config: RoundConfig = {
     playlistId: base.playlistId,
     clipDuration: base.clipDuration,
+    startOffset: base.startOffset,
     titleRevealDelay: base.titleRevealDelay,
     audioPreset: base.audioPreset,
     allowCasualMode: base.allowCasualMode,
@@ -745,6 +752,7 @@ roomsRouter.post('/rooms/:code/round', requireAuth, async (ctx) => {
   if (!body) return ctx.json({ message: 'Invalid request body' }, 400)
 
   const { playlistId, clipDuration, titleRevealDelay, hostName } = body
+  const startOffset: StartOffset = body.startOffset ?? DEFAULT_START_OFFSET
   const audioPreset: AudioPreset = body.audioPreset ?? 'minimal'
   const allowCasualMode: boolean = typeof body.allowCasualMode === 'boolean' ? body.allowCasualMode : false
 
@@ -754,6 +762,8 @@ roomsRouter.post('/rooms/:code/round', requireAuth, async (ctx) => {
     return ctx.json({ message: 'Invalid playlist ID' }, 400)
   if (!isValidClipDuration(clipDuration))
     return ctx.json({ message: 'Invalid clipDuration' }, 400)
+  if (!isValidStartOffset(startOffset))
+    return ctx.json({ message: 'Invalid startOffset' }, 400)
   if (!isValidTitleRevealDelay(titleRevealDelay))
     return ctx.json({ message: 'Invalid titleRevealDelay' }, 400)
   if (!isValidAudioPreset(audioPreset))
@@ -783,7 +793,7 @@ roomsRouter.post('/rooms/:code/round', requireAuth, async (ctx) => {
       ? roomState.pendingRound.roundNumber + 1
       : 1
 
-  const roundConfig: RoundConfig = { playlistId, clipDuration, titleRevealDelay, roundNumber, audioPreset, allowCasualMode }
+  const roundConfig: RoundConfig = { playlistId, clipDuration, startOffset, titleRevealDelay, roundNumber, audioPreset, allowCasualMode }
 
   const freshHost = await withFreshToken(host)
   if (!freshHost) return ctx.json({ message: 'Spotify authentication degraded — please re-authenticate' }, 503)
@@ -850,6 +860,9 @@ roomsRouter.post('/rooms/:code/round/pause', requireAuth, (ctx) => {
   if (round.currentSongIndex === -1) return ctx.json({ message: 'Round not started' }, 400)
 
   clearRoundTimers(round)
+  if (!round.paused && round.clipStartedAt !== undefined) {
+    round.clipElapsedMs = Math.min(Date.now() - round.clipStartedAt, currentClip(round).durationMs)
+  }
   round.paused = true
   broadcast(code, { type: 'song:pause', songIndex: round.currentSongIndex })
 
@@ -879,11 +892,10 @@ roomsRouter.post('/rooms/:code/round/sync', requireAuth, (ctx) => {
     void callSpotifyOnDevice(code, roomState!, 'pause', { signal, buildRequest: pauseRequest })
   } else {
     // Name the track: Spotify may still be on the previous song.
-    const startOffsetMs = round.config.clipDuration === 'full' ? 0 : SEEK_POSITION_MS
     const elapsedMs = round.clipStartedAt === undefined ? 0 : Date.now() - round.clipStartedAt
     void callSpotifyOnDevice(code, roomState!, 'play', {
       signal,
-      buildRequest: playTrackRequest(round.playlist[round.currentSongIndex].id, startOffsetMs + elapsedMs),
+      buildRequest: playTrackRequest(round.playlist[round.currentSongIndex].id, currentClip(round).startMs + elapsedMs),
     })
   }
 
@@ -966,7 +978,7 @@ const handleSetPlayerDevice = (source: 'host' | 'sdk') => async (ctx: Context<Au
       // (the "test song" activation problem on mobile).
       const prevDeviceId = roomState.activeDeviceId
       roomState.activeDeviceId = newId
-      const ok = await reissueExpectedTrack(code, roomState, expectedTrack.id, round!.config.clipDuration === 'full' ? 0 : SEEK_POSITION_MS, freshHost.access_token)
+      const ok = await reissueExpectedTrack(code, roomState, expectedTrack.id, currentClip(round!).startMs, freshHost.access_token)
       if (!ok) {
         console.error('[spotify:transfer] reissue failed', { code, source, deviceId: newId })
         // An explicit pick that can't be transferred to is a real dead end — tell
@@ -1044,12 +1056,6 @@ roomsRouter.get('/rooms/:code/player/devices', requireAuth, async (ctx) => {
 // Handles device drift (adopt new active device), track drift (re-issue play),
 // position drift (realign next-song timer), and paused state. See AC #5/#6.
 const POSITION_DRIFT_TOLERANCE_MS = 2_000
-
-function clipDurationMs(cd: ClipDuration, track: Track): number {
-  return cd === 'full'
-    ? Math.max(1_000, trackDurationMs(track) - FULL_MODE_TAIL_MS)
-    : cd * 1000
-}
 
 roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
   const host = ctx.var.host
@@ -1170,7 +1176,7 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
       console.log(`[host:resume] code=${code} state=ok device=${device.id} (round advanced mid-resume)`)
       return ctx.json({ state: 'ok', device: spotifyDevice, track: spotifyTrackUri, position: spotifyPositionMs, isPlaying: spotifyIsPlaying })
     }
-    const reissueStartOffsetMs = round.config.clipDuration === 'full' ? 0 : SEEK_POSITION_MS
+    const reissueStartOffsetMs = currentClip(round).startMs
     const reissueOk = await reissueExpectedTrack(code, roomState, expectedTrack.id, reissueStartOffsetMs, freshHost.access_token)
     if (!reissueOk) {
       console.log(`[host:resume] code=${code} state=drift-unresolvable device=${device.id}`)
@@ -1189,11 +1195,9 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
   // Skip when round.paused — the server is in a pause window where clipStartedAt
   // is stale relative to the playback clock; falsely "correcting" would re-arm
   // the autoAdvance timer against a phantom elapsed time.
-  const currentTrack = round.playlist[round.currentSongIndex]
-  const clipMs = clipDurationMs(round.config.clipDuration, currentTrack)
-  const startOffsetMs = round.config.clipDuration === 'full' ? 0 : SEEK_POSITION_MS
+  const { startMs, durationMs: clipMs } = currentClip(round)
   if (round.clipStartedAt !== undefined && !round.paused) {
-    const spotifyElapsedMs = Math.max(0, spotifyPositionMs - startOffsetMs)
+    const spotifyElapsedMs = Math.max(0, spotifyPositionMs - startMs)
 
     if (spotifyElapsedMs >= clipMs) {
       if (roomState.currentRound?.active && roomState.currentRound.roundNumber === round.roundNumber) {
@@ -1420,16 +1424,19 @@ roomsRouter.patch('/rooms/:code/round-config', requireAuth, async (ctx) => {
 
   const b = body as Record<string, unknown>
   const hasClip = Object.prototype.hasOwnProperty.call(b, 'clipDuration')
+  const hasStart = Object.prototype.hasOwnProperty.call(b, 'startOffset')
   const hasReveal = Object.prototype.hasOwnProperty.call(b, 'titleRevealDelay')
   const hasPreset = Object.prototype.hasOwnProperty.call(b, 'audioPreset')
   const hasCasual = Object.prototype.hasOwnProperty.call(b, 'allowCasualMode')
 
-  if (!hasClip && !hasReveal && !hasPreset && !hasCasual) {
+  if (!hasClip && !hasStart && !hasReveal && !hasPreset && !hasCasual) {
     return ctx.json({ message: 'No valid fields' }, 400)
   }
 
   if (hasClip && !isValidClipDuration(b.clipDuration))
     return ctx.json({ message: 'Invalid clipDuration' }, 400)
+  if (hasStart && !isValidStartOffset(b.startOffset))
+    return ctx.json({ message: 'Invalid startOffset' }, 400)
   if (hasReveal && !isValidTitleRevealDelay(b.titleRevealDelay))
     return ctx.json({ message: 'Invalid titleRevealDelay' }, 400)
   if (hasPreset && !isValidAudioPreset(b.audioPreset))
@@ -1441,6 +1448,7 @@ roomsRouter.patch('/rooms/:code/round-config', requireAuth, async (ctx) => {
   const merged: RoundConfig = {
     ...current,
     ...(hasClip ? { clipDuration: b.clipDuration as ClipDuration } : {}),
+    ...(hasStart ? { startOffset: b.startOffset as StartOffset } : {}),
     ...(hasReveal ? { titleRevealDelay: b.titleRevealDelay as TitleRevealDelay } : {}),
     ...(hasPreset ? { audioPreset: b.audioPreset as AudioPreset } : {}),
     ...(hasCasual ? { allowCasualMode: b.allowCasualMode as boolean } : {}),
@@ -1450,6 +1458,7 @@ roomsRouter.patch('/rooms/:code/round-config', requireAuth, async (ctx) => {
   roomState.currentRound.roundStartPayload = {
     ...roomState.currentRound.roundStartPayload,
     clipDuration: merged.clipDuration,
+    startOffset: merged.startOffset,
     titleRevealDelay: merged.titleRevealDelay,
     audioPreset: merged.audioPreset,
     allowCasualMode: merged.allowCasualMode,
@@ -1458,6 +1467,7 @@ roomsRouter.patch('/rooms/:code/round-config', requireAuth, async (ctx) => {
     roomState.pendingRound = {
       ...roomState.pendingRound,
       ...(hasClip ? { clipDuration: b.clipDuration as ClipDuration } : {}),
+      ...(hasStart ? { startOffset: b.startOffset as StartOffset } : {}),
       ...(hasReveal ? { titleRevealDelay: b.titleRevealDelay as TitleRevealDelay } : {}),
       ...(hasPreset ? { audioPreset: b.audioPreset as AudioPreset } : {}),
       ...(hasCasual ? { allowCasualMode: b.allowCasualMode as boolean } : {}),
@@ -1495,6 +1505,7 @@ roomsRouter.patch('/rooms/:code/round-config', requireAuth, async (ctx) => {
   // clobbered by an echo of the stale value for that row.
   const changedConfig: Partial<RoundConfig> = {
     ...(hasClip ? { clipDuration: merged.clipDuration } : {}),
+    ...(hasStart ? { startOffset: merged.startOffset } : {}),
     ...(hasReveal ? { titleRevealDelay: merged.titleRevealDelay } : {}),
     ...(hasPreset ? { audioPreset: merged.audioPreset } : {}),
     ...(hasCasual ? { allowCasualMode: merged.allowCasualMode } : {}),

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
-  import type { AudioPreset } from '../lib/api.ts'
+  import type { AudioPreset, StartOffset } from '../lib/api.ts'
   import { patchRoundConfig } from '../lib/api.ts'
   import { writeHostPrefs } from '../lib/hostPrefs.ts'
   import InfoTooltip from './InfoTooltip.svelte'
@@ -9,16 +9,18 @@
   type ClipDuration = number | 'full'
 
   type Mode = 'pre-round' | 'live'
-  type RowKey = 'clipDuration' | 'titleRevealDelay' | 'audioPreset' | 'allowCasualMode'
+  type RowKey = 'clipDuration' | 'startOffset' | 'titleRevealDelay' | 'audioPreset' | 'allowCasualMode'
 
   let {
     mode,
     code,
     clipDuration,
+    startOffset,
     titleRevealDelay,
     audioPreset,
     allowCasualMode,
     onClipDurationChange,
+    onStartOffsetChange,
     onTitleRevealDelayChange,
     onAudioPresetChange,
     onAllowCasualModeChange,
@@ -29,10 +31,12 @@
     mode: Mode
     code?: string
     clipDuration: ClipDuration
+    startOffset: StartOffset
     titleRevealDelay: TitleRevealDelay
     audioPreset: AudioPreset
     allowCasualMode: boolean
     onClipDurationChange?: (v: ClipDuration) => void
+    onStartOffsetChange?: (v: StartOffset) => void
     onTitleRevealDelayChange?: (v: TitleRevealDelay) => void
     onAudioPresetChange?: (v: AudioPreset) => void
     onAllowCasualModeChange?: (v: boolean) => void
@@ -52,6 +56,16 @@
     { value: 'full', label: 'Full' },
   ]
 
+  const START_OPTIONS: { value: StartOffset; label: string }[] = [
+    { value: 0, label: 'Beginning' },
+    { value: 15, label: '15s in' },
+    { value: 30, label: '30s in' },
+    { value: 60, label: '60s in' },
+  ]
+  // Full songs always play from the beginning; the saved choice returns with a timed clip.
+  const isFull = $derived(clipDuration === 'full')
+  const shownStart = $derived(isFull ? 0 : startOffset)
+
   const REVEAL_OPTIONS: { value: TitleRevealDelay; label: string }[] = [
     { value: 0, label: 'Now' },
     { value: 5, label: '5s' },
@@ -68,6 +82,7 @@
 
   const TOOLTIPS: Record<RowKey, string> = {
     clipDuration: 'How long each song plays before moving on.',
+    startOffset: 'How far into the song each clip starts. Short songs start earlier so the whole clip fits. Full songs always play from the beginning.',
     titleRevealDelay: 'How long until the song title and artist are revealed.',
     audioPreset: 'Celebration style when someone wins — Hype (loud), Deadpan (dry), Minimal (subtle).',
     allowCasualMode: 'Allow players to opt into autopilot where squares are marked for them at the end of a song.',
@@ -75,6 +90,7 @@
 
   const SAVED_COPY: Record<RowKey, string> = {
     clipDuration: 'Saved — applies to next song',
+    startOffset: 'Saved — applies to next song',
     titleRevealDelay: 'Saved — applies to next song',
     audioPreset: 'Saved — applies to next song',
     allowCasualMode: 'Saved',
@@ -83,12 +99,14 @@
   // Per-row save + error pill state (live mode only).
   let savedFlags = $state<Record<RowKey, boolean>>({
     clipDuration: false,
+    startOffset: false,
     titleRevealDelay: false,
     audioPreset: false,
     allowCasualMode: false,
   })
   let errorMsgs = $state<Record<RowKey, string | null>>({
     clipDuration: null,
+    startOffset: null,
     titleRevealDelay: null,
     audioPreset: null,
     allowCasualMode: null,
@@ -96,18 +114,21 @@
   // Per-row sequence counter — latest click wins; earlier responses ignored.
   const seqByRow: Record<RowKey, number> = {
     clipDuration: 0,
+    startOffset: 0,
     titleRevealDelay: 0,
     audioPreset: 0,
     allowCasualMode: 0,
   }
   const savedTimers: Record<RowKey, ReturnType<typeof setTimeout> | undefined> = {
     clipDuration: undefined,
+    startOffset: undefined,
     titleRevealDelay: undefined,
     audioPreset: undefined,
     allowCasualMode: undefined,
   }
   const errorTimers: Record<RowKey, ReturnType<typeof setTimeout> | undefined> = {
     clipDuration: undefined,
+    startOffset: undefined,
     titleRevealDelay: undefined,
     audioPreset: undefined,
     allowCasualMode: undefined,
@@ -139,8 +160,8 @@
 
   async function applyLive<K extends RowKey>(
     row: K,
-    newValue: ClipDuration | TitleRevealDelay | AudioPreset | boolean,
-    previousValue: ClipDuration | TitleRevealDelay | AudioPreset | boolean,
+    newValue: ClipDuration | StartOffset | TitleRevealDelay | AudioPreset | boolean,
+    previousValue: ClipDuration | StartOffset | TitleRevealDelay | AudioPreset | boolean,
     applyOptimistic: () => void,
     revert: () => void,
   ) {
@@ -180,6 +201,19 @@
       'clipDuration', v, prev,
       () => onClipDurationChange?.(v),
       () => onClipDurationChange?.(prev),
+    )
+  }
+
+  function selectStartOffset(v: StartOffset) {
+    const prev = startOffset
+    if (mode === 'pre-round') {
+      onStartOffsetChange?.(v)
+      return
+    }
+    applyLive(
+      'startOffset', v, prev,
+      () => onStartOffsetChange?.(v),
+      () => onStartOffsetChange?.(prev),
     )
   }
 
@@ -244,6 +278,32 @@
           class:selected={clipDuration === opt.value}
           onclick={() => selectClipDuration(opt.value)}
           aria-pressed={clipDuration === opt.value}
+        >{opt.label}</button>
+      {/each}
+    </div>
+  </section>
+
+  <section class="option-section">
+    <div class="row-header">
+      <h3 class="option-label">Start Point</h3>
+      <InfoTooltip label="Start Point" text={TOOLTIPS.startOffset} />
+      {#if mode === 'live'}
+        {#if savedFlags.startOffset}
+          <p class="saved-pill" role="status">{SAVED_COPY.startOffset}</p>
+        {:else if errorMsgs.startOffset}
+          <p class="error-pill" role="alert">{errorMsgs.startOffset}</p>
+        {/if}
+      {/if}
+    </div>
+    <div class="pill-group" role="group" aria-label="Start point">
+      {#each START_OPTIONS as opt (opt.value)}
+        <button
+          type="button"
+          class="pill"
+          class:selected={shownStart === opt.value}
+          disabled={isFull}
+          onclick={() => selectStartOffset(opt.value)}
+          aria-pressed={shownStart === opt.value}
         >{opt.label}</button>
       {/each}
     </div>
@@ -398,6 +458,7 @@
     border-color: var(--accent);
     color: var(--accent-fg);
   }
+  .pill:disabled { opacity: 0.5; cursor: not-allowed; }
   .pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   .saved-pill {

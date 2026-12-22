@@ -36,6 +36,7 @@ describe('AdvancedSettings — live mode', () => {
     const { getByRole } = render(AdvancedSettings, {
       mode: 'pre-round',
       clipDuration: 30,
+      startOffset: 60,
       titleRevealDelay: 5,
       audioPreset: 'minimal',
       allowCasualMode: false,
@@ -60,6 +61,7 @@ describe('AdvancedSettings — live mode', () => {
       mode: 'live',
       code: 'ABCD',
       clipDuration: 30,
+      startOffset: 60,
       titleRevealDelay: 5,
       audioPreset: 'minimal',
       allowCasualMode: false,
@@ -90,6 +92,7 @@ describe('AdvancedSettings — live mode', () => {
       mode: 'live',
       code: 'ABCD',
       clipDuration: 30,
+      startOffset: 60,
       titleRevealDelay: 5,
       audioPreset: 'minimal',
       allowCasualMode: false,
@@ -120,6 +123,7 @@ describe('AdvancedSettings — live mode', () => {
       mode: 'live',
       code: 'ABCD',
       clipDuration: 30,
+      startOffset: 60,
       titleRevealDelay: 5,
       audioPreset: 'minimal',
       allowCasualMode: false,
@@ -140,6 +144,7 @@ describe('AdvancedSettings — live mode', () => {
       mode: 'live',
       code: 'ABCD',
       clipDuration: 30,
+      startOffset: 60,
       titleRevealDelay: 5,
       audioPreset: 'minimal',
       allowCasualMode: false,
@@ -148,5 +153,39 @@ describe('AdvancedSettings — live mode', () => {
 
     await fireEvent.click(getByRole('button', { name: '30s' }))
     expect(patchMock).not.toHaveBeenCalled()
+  })
+
+  it('live mode: start point pill PATCHes and says it applies to the next song', async () => {
+    const { default: AdvancedSettings } = await import('../components/AdvancedSettings.svelte')
+    const api = await import('../lib/api.ts')
+    const hostPrefs = await import('../lib/hostPrefs.ts')
+    vi.mocked(api.patchRoundConfig).mockResolvedValue({ ok: true } as Response)
+    const onStart = vi.fn()
+    const { getByRole, findByRole } = render(AdvancedSettings, {
+      mode: 'live', code: 'ABCD', clipDuration: 30, startOffset: 60, titleRevealDelay: 5,
+      audioPreset: 'minimal', allowCasualMode: false, onStartOffsetChange: onStart,
+    })
+
+    expect(getByRole('button', { name: '60s in' }).getAttribute('aria-pressed')).toBe('true')
+    await fireEvent.click(getByRole('button', { name: 'Beginning' }))
+    expect(onStart).toHaveBeenCalledWith(0)
+    expect(api.patchRoundConfig).toHaveBeenCalledWith('ABCD', { startOffset: 0 })
+    expect((await findByRole('status')).textContent).toBe('Saved — applies to next song')
+    expect(hostPrefs.writeHostPrefs).toHaveBeenCalledWith({ startOffset: 0 })
+  })
+
+  it('locks the start point to the beginning for full songs, and restores it for clips', async () => {
+    const { default: AdvancedSettings } = await import('../components/AdvancedSettings.svelte')
+    const props = { mode: 'pre-round' as const, startOffset: 30 as const, titleRevealDelay: 5 as const, audioPreset: 'minimal' as const, allowCasualMode: false }
+    const { getByRole, rerender } = render(AdvancedSettings, { ...props, clipDuration: 'full' })
+
+    const pill = (name: string) => getByRole('button', { name }) as HTMLButtonElement
+    expect(['Beginning', '15s in', '30s in', '60s in'].every((n) => pill(n).disabled)).toBe(true)
+    expect(pill('Beginning').getAttribute('aria-pressed')).toBe('true')
+    expect(pill('30s in').getAttribute('aria-pressed')).toBe('false')
+
+    await rerender({ ...props, clipDuration: 30 })
+    expect(pill('30s in').disabled).toBe(false)
+    expect(pill('30s in').getAttribute('aria-pressed')).toBe('true')
   })
 })

@@ -957,6 +957,10 @@ describe('rehydrateRooms', () => {
     expect(room!.currentRound!.cards).toBeInstanceOf(Map)
     expect(room!.currentRound!.cards.get('host_1')).toHaveLength(1)
     expect(room!.currentRound!.songHistory).toHaveLength(1)
+    // Saved before the start point was a setting
+    expect(room!.currentRound!.config.startOffset).toBe(60)
+    expect(room!.currentRound!.roundStartPayload).toMatchObject({ startOffset: 60 })
+    expect(room!.pendingRound!.startOffset).toBe(60)
   })
 
   // Story 13-10 AC 8 — first-round pause survives restart

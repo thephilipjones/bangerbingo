@@ -47,10 +47,11 @@ describe('validateHostName', () => {
 
 describe('buildStartRoundPayload', () => {
   it('includes hostName when present (name field was visible on first round)', () => {
-    const payload = buildStartRoundPayload('pl_abc', 30, 5, 'Sarah', 'minimal', false)
+    const payload = buildStartRoundPayload('pl_abc', 30, 5, 'Sarah', 'minimal', false, 15)
     expect(payload).toEqual({
       playlistId: 'pl_abc',
       clipDuration: 30,
+      startOffset: 15,
       titleRevealDelay: 5,
       hostName: 'Sarah',
       audioPreset: 'minimal',
@@ -59,10 +60,11 @@ describe('buildStartRoundPayload', () => {
   })
 
   it('omits hostName key entirely when null (name field was hidden)', () => {
-    const payload = buildStartRoundPayload('pl_abc', 'full', null, null, 'deadpan', true)
+    const payload = buildStartRoundPayload('pl_abc', 'full', null, null, 'deadpan', true, 60)
     expect(payload).toEqual({
       playlistId: 'pl_abc',
       clipDuration: 'full',
+      startOffset: 60,
       titleRevealDelay: null,
       audioPreset: 'deadpan',
       allowCasualMode: true,
@@ -280,5 +282,17 @@ describe('RoundConfigOverlay (DOM)', () => {
     await fireEvent.keyDown(document, { key: 'Escape' })
     expect(onClose2).toHaveBeenCalledTimes(1)
     expect(api.startRound).not.toHaveBeenCalled()
+  })
+
+  it('sends the chosen start point', async () => {
+    const { default: RoundConfigOverlay } = await import('../components/RoundConfigOverlay.svelte')
+    const api = await import('../lib/api.ts')
+    const { findByText, getByRole, getByText } = render(RoundConfigOverlay, {
+      code: 'ABCD', initialHostName: 'Sarah', onClose: vi.fn(), onStarted: vi.fn(),
+    })
+    await fireEvent.click(await findByText('80s Pop'))
+    await fireEvent.click(getByText('Beginning'))
+    await fireEvent.click(getByRole('button', { name: /Start Round/i }))
+    expect(vi.mocked(api.startRound).mock.calls[0][1]).toMatchObject({ startOffset: 0 })
   })
 })

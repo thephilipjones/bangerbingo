@@ -1,7 +1,7 @@
 <script lang="ts">
   import { X, ArrowLeft } from 'phosphor-svelte'
   import AdvancedSettings from './AdvancedSettings.svelte'
-  import type { AudioPreset } from '../lib/api.ts'
+  import type { AudioPreset, StartOffset } from '../lib/api.ts'
   import type { TitleRevealDelay } from '../lib/bingo.ts'
   import { useOverlay } from '../lib/useOverlay.svelte.ts'
 
@@ -14,10 +14,12 @@
     onHostManagement,
     roundActive,
     clipDuration,
+    startOffset,
     titleRevealDelay,
     audioPreset,
     allowCasualMode,
     onClipDurationChange,
+    onStartOffsetChange,
     onTitleRevealDelayChange,
     onAudioPresetChange,
     onAllowCasualModeChange,
@@ -31,10 +33,12 @@
     onHostManagement: () => void
     roundActive: boolean
     clipDuration: ClipDuration
+    startOffset: StartOffset
     titleRevealDelay: TitleRevealDelay
     audioPreset: AudioPreset
     allowCasualMode: boolean
     onClipDurationChange: (v: ClipDuration) => void
+    onStartOffsetChange: (v: StartOffset) => void
     onTitleRevealDelayChange: (v: TitleRevealDelay) => void
     onAudioPresetChange: (v: AudioPreset) => void
     onAllowCasualModeChange: (v: boolean) => void
@@ -64,10 +68,12 @@
           mode="live"
           {code}
           {clipDuration}
+          {startOffset}
           {titleRevealDelay}
           {audioPreset}
           {allowCasualMode}
           {onClipDurationChange}
+          {onStartOffsetChange}
           {onTitleRevealDelayChange}
           {onAudioPresetChange}
           {onAllowCasualModeChange}

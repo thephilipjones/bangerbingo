@@ -63,11 +63,13 @@ export async function disconnectSpotify(): Promise<void> {
   if (!res.ok) throw new Error(`POST /api/account/spotify/disconnect failed: ${res.status}`)
 }
 
+export type StartOffset = 0 | 15 | 30 | 60 // seconds into the song
 export type AudioPreset = 'hype' | 'deadpan' | 'minimal'
 
 export interface StartRoundPayload {
   playlistId: string
   clipDuration: number | 'full'
+  startOffset?: StartOffset
   titleRevealDelay: number | null
   hostName?: string
   audioPreset: AudioPreset
@@ -105,6 +107,7 @@ export async function postStartNextRound(code: string): Promise<Response> {
 
 export interface RoundConfigPatch {
   clipDuration?: number | 'full'
+  startOffset?: StartOffset
   titleRevealDelay?: number | null
   audioPreset?: AudioPreset
   allowCasualMode?: boolean

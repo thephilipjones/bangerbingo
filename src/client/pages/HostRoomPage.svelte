@@ -874,10 +874,12 @@
     onHostManagement={handleSessionEnd}
     roundActive={game.tiles.length > 0}
     clipDuration={game.clipDuration}
+    startOffset={game.startOffset}
     titleRevealDelay={game.titleRevealDelay}
     audioPreset={game.audioPreset}
     allowCasualMode={game.allowCasualMode}
     onClipDurationChange={(v) => { game.clipDuration = v }}
+    onStartOffsetChange={(v) => { game.startOffset = v }}
     onTitleRevealDelayChange={(v) => { game.titleRevealDelay = v }}
     onAudioPresetChange={(v) => { game.audioPreset = v }}
     onAllowCasualModeChange={(v) => { game.allowCasualMode = v }}

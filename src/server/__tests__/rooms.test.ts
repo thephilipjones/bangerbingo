@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { Hono } from 'hono'
 import WebSocket from 'ws'
 import { initDb, upsertHost, createRoom } from '../db.ts'
-import type { RoundState, ClipDuration, TitleRevealDelay } from '../ws.ts'
+import type { RoundState, ClipDuration, StartOffset, TitleRevealDelay } from '../ws.ts'
 import type { Track } from '../music/spotify.ts'
 import type { Tile } from '../game/cards.ts'
 
@@ -877,7 +877,7 @@ function seedActiveRound(code = 'ABCD', clipDuration: ClipDuration = 30, titleRe
   const roomState = roomSockets.get(code)!
   const round: RoundState = {
     roundNumber: 1,
-    config: { playlistId: 'test_playlist', clipDuration, titleRevealDelay, roundNumber: 1, audioPreset: 'minimal', allowCasualMode: false },
+    config: { playlistId: 'test_playlist', clipDuration, startOffset: 60, titleRevealDelay, roundNumber: 1, audioPreset: 'minimal', allowCasualMode: false },
     playlist: makeTracksLocal(10),
     cards: new Map(),
     roundStartPayload: {},
@@ -3088,7 +3088,7 @@ describe('POST /api/rooms/:code/round/next-round', () => {
   function seedPending(code = 'ABCD') {
     const roomState = roomSockets.get(code)!
     roomState.pendingRound = {
-      playlistId: 'pl', clipDuration: 30, titleRevealDelay: 5,
+      playlistId: 'pl', clipDuration: 30, startOffset: 60, titleRevealDelay: 5,
       roundNumber: 2, audioPreset: 'minimal', allowCasualMode: false,
     }
   }
@@ -3150,7 +3150,7 @@ describe('POST /api/rooms/:code/round/next-round', () => {
     seedActiveRound() // active, not ended
     const roomState = roomSockets.get('ABCD')!
     roomState.pendingRound = {
-      playlistId: 'pl', clipDuration: 30, titleRevealDelay: 5,
+      playlistId: 'pl', clipDuration: 30, startOffset: 60, titleRevealDelay: 5,
       roundNumber: 2, audioPreset: 'minimal', allowCasualMode: false,
     }
 
@@ -4456,5 +4456,167 @@ describe('POST /api/rooms/:code/host/resume', () => {
     const json = await res.json()
     expect(json.state).toBe('ok')
     expect(round.currentSongIndex).toBe(0)
+  })
+})
+
+// ── Start point ────────────────────────────────────────────────────────────
+
+describe('start point', () => {
+  const PLAY = '/me/player/play'
+  let songMs: number
+  let spotify: { uri?: string; positionMs: number }
+  let plays: { uris?: string[]; position_ms?: number }[]
+  let sent: Record<string, unknown>[]
+
+  beforeEach(async () => {
+    initDb(':memory:')
+    roomSockets.clear()
+    vi.useFakeTimers()
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    songMs = 180_000
+    spotify = { positionMs: 0 }
+    plays = []
+    sent = []
+    const spotifyModule = await import('../music/spotify.ts')
+    vi.spyOn(spotifyModule, 'getPlaylistTracks').mockImplementation(async () => makeTracksLocal(30, songMs))
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (String(url).includes(PLAY)) plays.push(JSON.parse(String(init?.body)))
+      if (String(url).endsWith('/me/player') && !init?.method && spotify.uri) {
+        return new Response(JSON.stringify({
+          device: { id: 'laptop', name: 'Laptop', type: 'Computer', is_active: true },
+          item: { uri: spotify.uri }, progress_ms: spotify.positionMs, is_playing: true,
+        }), { status: 200 })
+      }
+      return new Response(null, { status: 204 })
+    })
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    roomState.activeDeviceId = 'laptop'
+    roomState.host = { readyState: 1, send: (m: string) => sent.push(JSON.parse(m)) } as unknown as WebSocket
+  })
+
+  afterEach(() => {
+    roomSockets.clear()
+    vi.clearAllTimers()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  const call = async (path: string, body?: object, method = 'POST') => {
+    const res = await makeApp().request(`/api/rooms/ABCD/${path}`, {
+      method,
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    return res
+  }
+  const startRound = (config: object = {}) =>
+    call('round', { playlistId: 'aaaaaaaaaaaaaaaaaaaaaa', clipDuration: 30, titleRevealDelay: null, ...config })
+  const round = () => roomSockets.get('ABCD')!.currentRound!
+  const lastStart = () => sent.filter((m) => m.type === 'song:start').at(-1)!
+
+  const CLIPS: ClipDuration[] = [20, 30, 45, 60, 'full']
+  const STARTS: StartOffset[] = [0, 15, 30, 60]
+  const combos = CLIPS.flatMap((clipDuration) => STARTS.flatMap((startOffset) =>
+    [180, 90, 50].map((songSeconds) => ({ clipDuration, startOffset, songSeconds }))))
+
+  it.each(combos)('clip $clipDuration, start $startOffset, $songSeconds s songs: Spotify, clients and the timer agree', async ({ clipDuration, startOffset, songSeconds }) => {
+    songMs = songSeconds * 1000
+    const playable = songMs - 1_000
+    const duration = clipDuration === 'full' ? playable : Math.min(clipDuration * 1000, playable)
+    const start = clipDuration === 'full' ? 0 : Math.min(startOffset * 1000, playable - duration)
+
+    expect((await startRound({ clipDuration, startOffset })).status).toBe(200)
+    await call('round/play')
+    expect(plays).toEqual([{ uris: [`spotify:track:${round().playlist[0].id}`], position_ms: start }])
+    expect(lastStart()).toMatchObject({ songIndex: 0, seekPositionMs: start, effectiveDurationMs: duration })
+
+    await vi.advanceTimersByTimeAsync(duration - 1)
+    expect(round().currentSongIndex).toBe(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(round().currentSongIndex).toBe(1)
+  })
+
+  it('defaults to 60s in when the client sends no start point', async () => {
+    await startRound()
+    expect(round().config.startOffset).toBe(60)
+  })
+
+  it.each([-1, 10, 45, '30', null, 'full'])('rejects start point %j', async (startOffset) => {
+    if (startOffset !== null) expect((await startRound({ startOffset })).status).toBe(400)
+    await startRound()
+    expect((await call('round-config', { startOffset }, 'PATCH')).status).toBe(400)
+    expect(round().config.startOffset).toBe(60)
+  })
+
+  it('a mid-song change waits for the next song, even through pause and resume', async () => {
+    await startRound({ clipDuration: 30, startOffset: 60 })
+    await call('round/play')
+    expect((await call('round-config', { clipDuration: 45, startOffset: 15 }, 'PATCH')).status).toBe(200)
+    expect(sent.at(-1)).toEqual({ type: 'round-config:changed', config: { clipDuration: 45, startOffset: 15 } })
+    expect(round().roundStartPayload).toMatchObject({ startOffset: 15 })
+
+    await call('round/pause')
+    await call('round/play')
+    expect(lastStart()).toMatchObject({ songIndex: 0, seekPositionMs: 60_000, effectiveDurationMs: 30_000 })
+    await call('round/next')
+    expect(lastStart()).toMatchObject({ songIndex: 1, seekPositionMs: 15_000, effectiveDurationMs: 45_000 })
+    expect(plays.at(-1)!.position_ms).toBe(15_000)
+  })
+
+  it('a host reconnect after a mid-song change does not skip or restart the song', async () => {
+    await startRound({ clipDuration: 30, startOffset: 60 })
+    await call('round/play')
+    await call('round-config', { startOffset: 0 }, 'PATCH')
+    await vi.advanceTimersByTimeAsync(5_000)
+    spotify = { uri: `spotify:track:${round().playlist[0].id}`, positionMs: 65_000 }
+    expect((await (await call('host/resume')).json()).state).toBe('ok')
+
+    // Spotify on the wrong track: re-issued from where this song started.
+    spotify.uri = 'spotify:track:other'
+    expect((await (await call('host/resume')).json()).state).toBe('drift-corrected')
+    expect(plays.at(-1)!.position_ms).toBe(60_000)
+  })
+
+  it('resuming plays only the rest of the clip, so it cannot overrun the song', async () => {
+    songMs = 90_000
+    await startRound({ clipDuration: 60, startOffset: 60 }) // plays 29s–89s
+    await call('round/play')
+    await vi.advanceTimersByTimeAsync(50_000)
+    await call('round/pause')
+    await call('round/pause') // a repeat must not count the paused time
+    await vi.advanceTimersByTimeAsync(20_000)
+    await call('round/pause')
+    await call('round/play')
+    await vi.advanceTimersByTimeAsync(4_000)
+    await call('round/pause')
+    await call('round/play')
+    await vi.advanceTimersByTimeAsync(5_999)
+    expect(round().currentSongIndex).toBe(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(round().currentSongIndex).toBe(1)
+  })
+
+  it('skipping while paused gives the next song its whole clip', async () => {
+    await startRound({ clipDuration: 30, startOffset: 15 })
+    await call('round/play')
+    await vi.advanceTimersByTimeAsync(20_000)
+    await call('round/pause')
+    await call('round/next')
+    expect(plays.at(-1)!.position_ms).toBe(15_000)
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(round().currentSongIndex).toBe(1)
+  })
+
+  it('carries into the next round', async () => {
+    await startRound({ startOffset: 15 })
+    await call('round-config', { startOffset: 30 }, 'PATCH')
+    round().active = false
+    round().ended = true
+    expect((await call('round/next-round')).status).toBe(200)
+    expect(round().roundNumber).toBe(2)
+    expect(round().config.startOffset).toBe(30)
   })
 })

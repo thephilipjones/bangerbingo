@@ -29,6 +29,7 @@ describe('hostPrefs', () => {
     expect(parsed.schemaVersion).toBe(1)
     expect(readHostPrefs()).toEqual({
       clipDuration: 45,
+      startOffset: 60,
       titleRevealDelay: 15,
       audioPreset: 'hype',
       allowCasualMode: true,
@@ -40,6 +41,7 @@ describe('hostPrefs', () => {
     writeHostPrefs({ clipDuration: 60 })
     expect(readHostPrefs()).toEqual({
       clipDuration: 60,
+      startOffset: 60,
       titleRevealDelay: 15,
       audioPreset: 'hype',
       allowCasualMode: true,
@@ -50,6 +52,7 @@ describe('hostPrefs', () => {
     writeHostPrefs({ audioPreset: 'deadpan' })
     expect(readHostPrefs()).toEqual({
       clipDuration: 30,
+      startOffset: 60,
       titleRevealDelay: 10,
       audioPreset: 'deadpan',
       allowCasualMode: true, // casual mode defaults on since 6e99e0f
@@ -109,6 +112,7 @@ describe('hostPrefs', () => {
     writeHostPrefs({ preferredDeviceId: 'abc123' })
     expect(readHostPrefs()).toEqual({
       clipDuration: 45,
+      startOffset: 60,
       titleRevealDelay: 15,
       audioPreset: 'hype',
       allowCasualMode: true,
@@ -139,5 +143,19 @@ describe('hostPrefs', () => {
       preferredDeviceId: 42,
     })
     expect(readHostPrefs()).toBeNull()
+  })
+
+  it('round-trips startOffset, and rejects an invalid one', () => {
+    writeHostPrefs({ startOffset: 0 })
+    expect(readHostPrefs()!.startOffset).toBe(0)
+    writeHostPrefs({ startOffset: 7 as never })
+    expect(readHostPrefs()).toBeNull()
+  })
+
+  it('keeps prefs saved before startOffset existed', () => {
+    store['bb:host-prefs:v1'] = JSON.stringify({
+      schemaVersion: 1, clipDuration: 45, titleRevealDelay: 0, audioPreset: 'hype', allowCasualMode: false,
+    })
+    expect(readHostPrefs()).toMatchObject({ clipDuration: 45, startOffset: 60, audioPreset: 'hype' })
   })
 })

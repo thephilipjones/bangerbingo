@@ -9,10 +9,10 @@
   import { cubicOut } from 'svelte/easing'
   import { X, ArrowRight, CaretRight, Info } from 'phosphor-svelte'
   import { startRound } from '../lib/api.ts'
-  import type { AudioPreset } from '../lib/api.ts'
+  import type { AudioPreset, StartOffset } from '../lib/api.ts'
   import type { TitleRevealDelay } from '../lib/bingo.ts'
   import { validateHostName, buildStartRoundPayload } from '../lib/roundConfig.ts'
-  import { readHostPrefs, writeHostPrefs } from '../lib/hostPrefs.ts'
+  import { DEFAULT_START_OFFSET, readHostPrefs, writeHostPrefs } from '../lib/hostPrefs.ts'
   import AdvancedSettings from './AdvancedSettings.svelte'
   import { useOverlay } from '../lib/useOverlay.svelte.ts'
   import { extractPlaylistId } from '../lib/playlistUrl.ts'
@@ -54,6 +54,7 @@
   let audioPreset = $state<AudioPreset>('minimal')
   let allowCasualMode = $state(false)
   let clipDuration = $state<ClipDuration>(30)
+  let startOffset = $state<StartOffset>(DEFAULT_START_OFFSET)
   let titleRevealDelay = $state<TitleRevealDelay>(10)
 
   let {
@@ -341,9 +342,10 @@
         nameResult.trimmed,
         audioPreset,
         allowCasualMode,
+        startOffset,
       )
       await startRound(code, payload)
-      writeHostPrefs({ clipDuration, titleRevealDelay, audioPreset, allowCasualMode })
+      writeHostPrefs({ clipDuration, startOffset, titleRevealDelay, audioPreset, allowCasualMode })
       onStarted(nameResult.trimmed)
     } catch (err) {
       sourceError = err instanceof Error ? err.message : 'Failed to start round'
@@ -370,6 +372,7 @@
     const prefs = readHostPrefs()
     if (prefs) {
       clipDuration = prefs.clipDuration
+      startOffset = prefs.startOffset
       titleRevealDelay = prefs.titleRevealDelay
       audioPreset = prefs.audioPreset
       allowCasualMode = prefs.allowCasualMode
@@ -522,10 +525,12 @@
           <AdvancedSettings
             mode="pre-round"
             {clipDuration}
+            {startOffset}
             {titleRevealDelay}
             {audioPreset}
             {allowCasualMode}
             onClipDurationChange={(v) => { clipDuration = v }}
+            onStartOffsetChange={(v) => { startOffset = v }}
             onTitleRevealDelayChange={(v) => { titleRevealDelay = v }}
             onAudioPresetChange={(v) => { audioPreset = v }}
             onAllowCasualModeChange={(v) => { allowCasualMode = v }}

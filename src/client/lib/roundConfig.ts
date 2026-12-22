@@ -1,7 +1,7 @@
 // Pure helpers extracted from RoundConfigOverlay so the validation + payload-building
 // logic can be unit-tested without a DOM. The overlay component imports and uses these.
 
-import type { StartRoundPayload, AudioPreset } from './api.ts'
+import type { StartRoundPayload, AudioPreset, StartOffset } from './api.ts'
 
 export interface HostNameValidation {
   trimmed: string | null
@@ -26,10 +26,12 @@ export function buildStartRoundPayload(
   hostName: string | null,
   audioPreset: AudioPreset,
   allowCasualMode: boolean,
+  startOffset: StartOffset,
 ): StartRoundPayload {
   return {
     playlistId,
     clipDuration,
+    startOffset,
     titleRevealDelay,
     audioPreset,
     allowCasualMode,

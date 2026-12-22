@@ -8,17 +8,20 @@ import { getRoomByCode, getHostById, upsertActiveRoom, deleteActiveRoom, getAllA
 import { runCasualModeSweep, replayAutoMarksToSocket } from './rooms.ts'
 import type { Track } from './music/spotify.ts'
 import { generateCard, type Tile } from './game/cards.ts'
+import { DEFAULT_START_OFFSET, type ClipWindow } from './game/clip.ts'
 import { startHeartbeat, stopHeartbeat, recordPong } from './heartbeat.ts'
 
 // ── Round config types ─────────────────────────────────────────────────────
 
 export type ClipDuration = 20 | 30 | 45 | 60 | 'full'
+export type StartOffset = 0 | 15 | 30 | 60 // seconds into the song; ignored when clipDuration is 'full'
 export type TitleRevealDelay = 0 | 5 | 10 | 15 | null // null = never
 export type AudioPreset = 'hype' | 'deadpan' | 'minimal'
 
 export interface RoundConfig {
   playlistId: string
   clipDuration: ClipDuration
+  startOffset: StartOffset
   titleRevealDelay: TitleRevealDelay
   roundNumber: number
   audioPreset: AudioPreset
@@ -62,6 +65,10 @@ export interface RoundState {
   // armed. Used by /host/resume (Story 12-2) to compute Spotify drift vs.
   // server-expected elapsed. Not persisted.
   clipStartedAt?: number
+  // How much of the clip had played when the host paused. Not persisted.
+  clipElapsedMs?: number
+  // What the current song is playing, fixed when it starts.
+  currentClip?: ClipWindow
   // Casual Mode (Story 8-5): per-player set of already-swept tile indices.
   // Not persisted — reset to empty Map() on rehydrate. `playerCasualModes` IS
   // persisted across restart (Story 13-2), so the catch-up sweep picks up
@@ -153,6 +160,7 @@ export function persistRoomState(code: string): void {
       currentSongRevealed: round.currentSongRevealed,
       songHistory: round.songHistory,
       paused: round.paused,
+      currentClip: round.currentClip,
       ended: round.ended,
       winData: round.winData,
     } : undefined,
@@ -188,7 +196,7 @@ export function rehydrateRooms(): void {
       hostUserId: snap.hostUserId,
       hostHasEverConnected: true,
       guests: new Map(),
-      pendingRound: snap.pendingRound,
+      pendingRound: snap.pendingRound && { startOffset: DEFAULT_START_OFFSET, ...snap.pendingRound },
       activeDeviceId: snap.activeDeviceId ?? snap.sdkDeviceId,
       browserSdkDeviceId: snap.browserSdkDeviceId,
       deviceExplicit: snap.deviceExplicit === true,
@@ -201,10 +209,12 @@ export function rehydrateRooms(): void {
         return {
           ...snapRound,
           config: {
+            startOffset: DEFAULT_START_OFFSET,
             ...snapRound.config,
             audioPreset: snapRound.config?.audioPreset ?? 'minimal',
           },
           roundStartPayload: {
+            startOffset: DEFAULT_START_OFFSET,
             ...snapRound.roundStartPayload,
             audioPreset: snapRound.roundStartPayload?.audioPreset ?? 'minimal',
           },
