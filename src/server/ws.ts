@@ -317,6 +317,10 @@ function parseCookies(header: string | undefined): Record<string, string> {
 
 export const joinRateLimit = new Map<string, { count: number; resetAt: number }>()
 
+// Per minute. A whole party can share one IP (home Wi-Fi, or the proxy in front
+// of us), and reconnects and refreshes count too.
+const JOIN_LIMIT_PER_MINUTE = 60
+
 function checkJoinRateLimit(ip: string): boolean {
   const now = Date.now()
   const entry = joinRateLimit.get(ip)
@@ -324,7 +328,7 @@ function checkJoinRateLimit(ip: string): boolean {
     joinRateLimit.set(ip, { count: 1, resetAt: now + 60_000 })
     return true
   }
-  if (entry.count >= 10) return false
+  if (entry.count >= JOIN_LIMIT_PER_MINUTE) return false
   entry.count++
   return true
 }
@@ -353,8 +357,8 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
 
   // Rate-limit guest joins (no valid session cookie) before allocating heartbeat
   // resources, so blocked attempts don't leak ping intervals. IP comes from
-  // req.socket.remoteAddress and assumes no reverse proxy in front of Node — if
-  // one is reintroduced, switch to a trusted X-Forwarded-For parse.
+  // req.socket.remoteAddress so behind a reverse proxy every
+  // guest shares one budget. Telling them apart needs a trusted client-IP header.
   if (!sessionUserId) {
     const ip = req.socket.remoteAddress ?? 'unknown'
     if (!checkJoinRateLimit(ip)) {

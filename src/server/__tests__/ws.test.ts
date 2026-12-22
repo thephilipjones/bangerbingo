@@ -147,7 +147,7 @@ beforeEach(async () => {
   initDb(':memory:')
   roomSockets.clear()
   // Load-bearing: every guest test connects from 127.0.0.1; without this clear,
-  // 10 connects per file would exhaust the per-IP budget and following tests
+  // 60 connects per file would exhaust the per-IP budget and following tests
   // would close 4429 instead of their expected codes.
   joinRateLimit.clear()
   server = createAdaptorServer({ fetch: app.fetch })
@@ -1900,15 +1900,15 @@ describe('square:auto-marked', () => {
 // ── Guest join rate limit (Story 13-5) ───────────────────────────────────
 
 describe('Guest join rate limit', () => {
-  it('11th guest join attempt from same IP within 60s receives close code 4429', async () => {
-    // First 10 attempts go to a non-existent room — rate limit counts them, room lookup fails with 4004
-    for (let i = 0; i < 10; i++) {
+  it('61st guest join attempt from same IP within 60s receives close code 4429', async () => {
+    // First 60 attempts go to a non-existent room — rate limit counts them, room lookup fails with 4004
+    for (let i = 0; i < 60; i++) {
       const ws = rawConnect(`/ws?code=ZZZZ&name=Attempt${i}`)
       const closed = await waitClose(ws)
       expect(closed.code).toBe(4004)
     }
-    // 11th attempt — rate limit exceeded
-    const ws = rawConnect('/ws?code=ZZZZ&name=Attempt11')
+    // 61st attempt — rate limit exceeded
+    const ws = rawConnect('/ws?code=ZZZZ&name=Attempt61')
     const closed = await waitClose(ws)
     expect(closed.code).toBe(4429)
     expect(closed.reason).toBe('Too many requests')
