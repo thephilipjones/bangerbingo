@@ -27,7 +27,8 @@ Lint, test and build must pass before work is called done; CI runs all three.
 
 ## Remotes and deploys
 
-- `origin` is Gitea (https://git.philipjones.app/philip/bangerbingo), the canonical host, over SSH via the `gitea` alias in `~/.ssh/config`. HTTPS git does not work: Authelia sits in front. `github` is the GitHub copy.
+- `origin` is Gitea (https://git.philipjones.app/philip/bangerbingo), the canonical host. It fetches over HTTP on the tailnet and pushes over SSH via the `gitea` alias in `~/.ssh/config`. The public HTTPS address does not work with git: Authelia sits in front. `github` is the GitHub copy.
+- Ideas and bugs live in Gitea Issues, readable with `fj` or T3's issue tools.
 - CI and deploys are Gitea Actions in `.gitea/workflows/`; GitHub does not run them.
 - A push to `main` on Gitea deploys staging. A `prod-YYYY-MM-DD-NN` tag deploys production.
 - Push feature branches freely (`git push -u origin feat/<slug>`). Ship only when Philip asks, and only with `scripts/ship`, never by pushing `main` or a tag yourself:
