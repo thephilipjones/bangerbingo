@@ -161,7 +161,7 @@ describe('connectAsGuest', () => {
     const onError = vi.fn()
     connectAsGuest('Philip', 'ABCD', { onConnect: vi.fn(), onError, onMessage: vi.fn() })
     mockInstance.onclose!({ code: 1006 })
-    expect(onError).toHaveBeenCalledWith('Connection failed — please try again')
+    expect(onError).toHaveBeenCalledWith(expect.stringMatching(/^Connection failed — please try again \(error \d+\)$/))
   })
 
   it('does not call onError on clean close after session:connect', () => {

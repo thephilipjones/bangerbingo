@@ -82,7 +82,7 @@ export function connectAsGuest(name: string, code: string, handlers: GuestHandle
     if (message) {
       handlers.onError(message)
     } else if (!sessionConnected && event.code !== 1000) {
-      handlers.onError('Connection failed — please try again')
+      handlers.onError(`Connection failed — please try again (error ${event.code})`)
     }
   }
 
