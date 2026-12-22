@@ -33,7 +33,7 @@ Full PRD, UX spec, and epics live in [_bmad-output/](./_bmad-output/):
 
 ### Prerequisites
 
-- Node 20+
+- Node 22 (see `.nvmrc`; matches CI and the Dockerfile)
 - A [Spotify Developer app](https://developer.spotify.com/dashboard)
 - Spotify Premium (for the host account)
 
@@ -131,7 +131,7 @@ Spotify requires the OAuth redirect URI to match a URI registered on the Spotify
 ### Troubleshooting
 
 - **Spotify login bounces back with `?error=missing_verifier`.** You opened the app at `http://localhost:5173` but `SPOTIFY_REDIRECT_URI` points at `http://127.0.0.1:5173/auth/callback`. The PKCE cookie is bound to the origin that set it, so `localhost` and `127.0.0.1` don't share cookies. Always open the app at `http://127.0.0.1:5173/` (Vite's terminal output now shows both `localhost` and `127.0.0.1` URLs since the dev server binds all interfaces — use the `127.0.0.1` one).
-- **Port already in use (3000 or 5173).** Something else (old `npm run dev`, another app) is holding the port. Find and kill it: `lsof -i :3000` / `lsof -i :5173`, then `kill <pid>`. Or change `PORT` in `.env` (server) — Vite's 5173 is hardcoded in [vite.config.ts](vite.config.ts).
+- **Port already in use (3000 or 5173).** Something else (old `npm run dev`, another app) is holding the port. Find and kill it: `lsof -i :3000` / `lsof -i :5173`, then `kill <pid>`. Or run on other ports: `PORT` (server) and `VITE_PORT` (client), e.g. `PORT=3001 VITE_PORT=5174 npm run dev`. Hosting (Spotify login) only works on the port in your registered redirect URI.
 - **Phone browser warns about an insecure connection.** Expected. Dev has no TLS — you're hitting plain HTTP over Tailscale. Proceed through the warning. HTTPS lands in Epic 6 deploy stories.
 - **Spotify returns `400 INVALID_CLIENT` / `redirect_uri_mismatch`.** The redirect URI you're using isn't registered on the Spotify app. Either register the tailnet URL as a second Redirect URI, or connect Spotify from the Macbook at `127.0.0.1:5173` (see Spotify auth section above).
 
@@ -254,7 +254,7 @@ git worktree add ../bb-feat-my-feature feat/my-feature
 # Work in the isolated checkout
 cd ../bb-feat-my-feature
 npm install          # separate node_modules
-npm run dev          # separate Vite port, separate DB file
+PORT=3001 VITE_PORT=5174 npm run dev  # own ports, own DB file
 # ... Claude agent works here independently
 
 # When done, merge and clean up

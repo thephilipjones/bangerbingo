@@ -8,10 +8,12 @@ dist/
 # Server-side override (Ansible-managed, not tracked)
 docker-compose.override.yml
 
-# AI tool personal settings and framework tooling (not project config)
-.claude/
+# AI tool personal settings (not project config). BMAD skills and _bmad/ are
+# committed so that every git worktree gets them.
+.claude/*
+!.claude/skills/
 .gemini/
-_bmad/
+__pycache__/
 
 # Spike files (contain hardcoded tokens — never commit)
 spike-sdk.html
