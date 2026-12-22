@@ -378,6 +378,56 @@ export function replayAutoMarksToSocket(
   } catch { /* ignore broken socket */ }
 }
 
+const START_CHECK_DELAYS_MS = [1_000, 1_500, 2_000]
+const START_TOLERANCE_MS = 2_000
+
+// Some Spotify apps (seen on iPhone) accept a play command but ignore its
+// position_ms and start at 0:00. Once the song is audible, seek if it is playing
+// from before the start point. Seeks at most once per call: if the device ignores
+// that too, repeating it would only make the song stutter.
+async function ensureStartPosition(roomCode: string, roomState: RoomState): Promise<void> {
+  const round = roomState.currentRound
+  if (!round || currentClip(round).startMs === 0) return
+  const songIndex = round.currentSongIndex
+  const { startMs } = currentClip(round)
+  const expectedUri = `spotify:track:${round.playlist[songIndex].id}`
+  const stillPlaying = (): boolean =>
+    roomSockets.get(roomCode) === roomState && roomState.currentRound === round
+    && round.active && !round.paused && round.currentSongIndex === songIndex
+
+  let sought = false
+  for (const delay of START_CHECK_DELAYS_MS) {
+    await new Promise((resolve) => setTimeout(resolve, delay).unref())
+    const accessToken = getHostById(roomState.hostUserId)?.access_token
+    if (!stillPlaying() || !accessToken) return
+    const headers = { Authorization: `Bearer ${accessToken}` }
+    try {
+      const res = await spotifyFetch('https://api.spotify.com/v1/me/player', { headers }, 3_000)
+      if (res.status !== 200) continue
+      const body = await res.json() as {
+        device?: { id?: string | null; type?: string } | null
+        item?: { uri?: string } | null
+        progress_ms?: number | null
+        is_playing?: boolean
+      }
+      if (body.item?.uri !== expectedUri || !body.is_playing || typeof body.progress_ms !== 'number') continue
+      const early = body.progress_ms < startMs - START_TOLERANCE_MS
+      console.log(`[spotify:start-check] code=${roomCode} songIndex=${songIndex} device=${body.device?.type} start=${startMs} reported=${body.progress_ms} sought=${sought} early=${early}`)
+      if (!early || sought) return
+      if (!stillPlaying()) return
+      // Join where the clip timer has got to, so the clip still ends on time.
+      const positionMs = startMs + (round.clipStartedAt === undefined ? 0 : Date.now() - round.clipStartedAt)
+      const deviceId = body.device?.id ?? roomState.activeDeviceId
+      const query = `position_ms=${positionMs}${deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : ''}`
+      sought = true
+      const seekRes = await spotifyFetch(`https://api.spotify.com/v1/me/player/seek?${query}`, { method: 'PUT', headers }, 3_000)
+      if (!seekRes.ok) console.error(`[spotify:seek] ${seekRes.status}`, await seekRes.text().catch(() => ''))
+    } catch (err) {
+      console.warn(`[spotify:start-check] code=${roomCode} failed —`, err)
+    }
+  }
+}
+
 function startSong(roomCode: string, roomState: RoomState, songIndex: number): void {
   const round = roomState.currentRound!
 
@@ -477,6 +527,7 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
       buildRequest: isTrackChange ? startRequest : resumeRequest,
       retryBuildRequest: startRequest,
     })
+    if (isTrackChange && !signal.aborted) await ensureStartPosition(roomCode, roomState)
   })().catch((err) => console.error('[spotify:play]', err))
 
   // P4: capture roundNumber so stale timers from a previous round don't fire against a new one
@@ -896,7 +947,7 @@ roomsRouter.post('/rooms/:code/round/sync', requireAuth, (ctx) => {
     void callSpotifyOnDevice(code, roomState!, 'play', {
       signal,
       buildRequest: playTrackRequest(round.playlist[round.currentSongIndex].id, currentClip(round).startMs + elapsedMs),
-    })
+    }).then(() => { if (!signal.aborted) return ensureStartPosition(code, roomState!) })
   }
 
   return ctx.json({})
@@ -1262,6 +1313,7 @@ async function reissueExpectedTrack(
       console.error(`[host:resume] reissue ${res.status} code=${code}`)
       return false
     }
+    void ensureStartPosition(code, roomState)
     return true
   } catch (err) {
     console.error('[host:resume] reissue fetch failed', err)
