@@ -198,6 +198,32 @@ describe('RoundConfigOverlay (DOM)', () => {
     expect('hostName' in payload2).toBe(false)
   })
 
+  describe('holiday picks', () => {
+    const mixed = [
+      { name: '80s Pop', description: '', playlistId: 'pl_80s' },
+      { name: 'Christmas Hits', description: '', playlistId: 'pl_xmas', season: 'christmas' },
+    ]
+    async function renderOn(date: Date) {
+      vi.useFakeTimers({ now: date, toFake: ['Date'] })
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => mixed }))
+      const { default: RoundConfigOverlay } = await import('../components/RoundConfigOverlay.svelte')
+      const view = render(RoundConfigOverlay, { code: 'ABCD', initialHostName: 'Sarah', onClose: vi.fn(), onStarted: vi.fn() })
+      await view.findByText('Christmas Hits')
+      return [...view.container.querySelectorAll('.preset-name')].map((el) => el.textContent)
+    }
+    afterEach(() => { vi.useRealTimers() })
+
+    it('leads with the Christmas presets in season, without repeating them below', async () => {
+      expect(await renderOn(new Date(2026, 11, 22))).toEqual(['Christmas Hits', '80s Pop'])
+      expect(document.body.textContent).toContain('Holiday Picks')
+    })
+
+    it('returns them to their usual place after December 27', async () => {
+      expect(await renderOn(new Date(2026, 11, 28))).toEqual(['80s Pop', 'Christmas Hits'])
+      expect(document.body.textContent).not.toContain('Holiday Picks')
+    })
+  })
+
   it('(iv) URL paste auto-selects the playlist and shows synthetic result', async () => {
     const VALID_ID = '37i9dQZF1DXcBWIGoYBM5M'
     // Story 14-2 changed this endpoint to answer with playlist metadata rather

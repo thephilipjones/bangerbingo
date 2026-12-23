@@ -7,7 +7,7 @@
   import { onMount } from 'svelte'
   import { fade } from 'svelte/transition'
   import { cubicOut } from 'svelte/easing'
-  import { X, ArrowRight, CaretRight, Info } from 'phosphor-svelte'
+  import { X, ArrowRight, CaretRight, Info, TreeEvergreen } from 'phosphor-svelte'
   import { startRound } from '../lib/api.ts'
   import type { AudioPreset, SongMix, StartOffset } from '../lib/api.ts'
   import type { TitleRevealDelay } from '../lib/bingo.ts'
@@ -16,6 +16,7 @@
   import AdvancedSettings from './AdvancedSettings.svelte'
   import { useOverlay } from '../lib/useOverlay.svelte.ts'
   import { isMobileHost } from '../lib/isMobileHost.ts'
+  import { isChristmasSeason } from '../lib/holidays.ts'
   import { extractPlaylistId } from '../lib/playlistUrl.ts'
 
   function ticketIn(_node: Element) {
@@ -96,6 +97,7 @@
     name: string
     description: string
     playlistId: string
+    season?: 'christmas'
   }
 
   interface PlaylistResult {
@@ -106,6 +108,9 @@
   }
 
   let presets = $state<Preset[]>([])
+  const christmasSeason = isChristmasSeason()
+  const holidayPresets = $derived(christmasSeason ? presets.filter((p) => p.season === 'christmas') : [])
+  const otherPresets = $derived(presets.filter((p) => !holidayPresets.includes(p)))
   let presetsLoading = $state(false)
   let presetsError = $state('')
   let spotifyDegraded = $state(false)
@@ -414,6 +419,18 @@
   })
 </script>
 
+{#snippet presetCard(preset: Preset)}
+  <button
+    class="preset-card"
+    class:selected={selectedPlaylist?.id === preset.playlistId}
+    aria-pressed={selectedPlaylist?.id === preset.playlistId}
+    onclick={() => selectPreset(preset)}
+  >
+    <span class="preset-name">{preset.name}</span>
+    <span class="preset-desc">{preset.description}</span>
+  </button>
+{/snippet}
+
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
@@ -532,17 +549,22 @@
               {/if}
             </div>
           {:else}
+            {#if holidayPresets.length > 0}
+              <section class="holiday-section" aria-labelledby="holiday-heading">
+                <h3 id="holiday-heading" class="holiday-heading">
+                  <TreeEvergreen size={18} weight="fill" aria-hidden="true" />
+                  Holiday Picks
+                </h3>
+                <div class="preset-grid">
+                  {#each holidayPresets as preset (preset.playlistId)}
+                    {@render presetCard(preset)}
+                  {/each}
+                </div>
+              </section>
+            {/if}
             <div class="preset-grid">
-              {#each presets as preset (preset.playlistId)}
-                <button
-                  class="preset-card"
-                  class:selected={selectedPlaylist?.id === preset.playlistId}
-                  aria-pressed={selectedPlaylist?.id === preset.playlistId}
-                  onclick={() => selectPreset(preset)}
-                >
-                  <span class="preset-name">{preset.name}</span>
-                  <span class="preset-desc">{preset.description}</span>
-                </button>
+              {#each otherPresets as preset (preset.playlistId)}
+                {@render presetCard(preset)}
               {/each}
             </div>
           {/if}
@@ -914,6 +936,29 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+
+  /* Christmas highlight: red and green, only shown in season */
+  .holiday-section {
+    margin-bottom: 1rem;
+    padding: 0.75rem;
+    border: var(--rule-thin) solid var(--rule);
+    border-top: var(--rule-heavy) solid var(--palette-signal);
+    box-shadow: inset 0 var(--rule-thick) 0 var(--ok);
+  }
+
+  .holiday-heading {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0.15rem 0 0.6rem;
+    font-size: 0.95rem;
+    font-weight: 700;
+  }
+  .holiday-heading :global(svg) { color: var(--ok); }
+
+  .holiday-section .preset-card { border-left: var(--rule-heavy) solid var(--ok); }
+  .holiday-section .preset-card:nth-child(even) { border-left-color: var(--palette-signal); }
+  .holiday-section .preset-card:first-child { grid-column: 1 / -1; }
 
   /* Search input */
   .search-input {
