@@ -21,10 +21,6 @@ function cardKey(card: Tile[]): string {
   return card.filter(t => !t.free).map(t => t.trackId).join(',')
 }
 
-export function buildPool(tracks: Track[], excludedIds: Set<string>): Track[] {
-  return shuffle(tracks.filter(t => !excludedIds.has(t.id)))
-}
-
 export function generateCard(pool: Track[]): Tile[] {
   const sample = shuffle(pool).slice(0, 25)
   const tiles: Tile[] = sample.map(t => ({

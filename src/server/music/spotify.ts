@@ -1,4 +1,6 @@
 import { spotifyFetch } from '../spotifyFetch.ts'
+import { shuffle } from '../game/cards.ts'
+import { suggestSongMix, type SongMix } from '../game/songMix.ts'
 
 // ── Error types ────────────────────────────────────────────────────────────
 
@@ -22,6 +24,7 @@ export interface Track {
   id: string
   title: string
   artist: string
+  albumId?: string // absent in rounds saved before it was recorded
   albumArtUrl: string
   durationMs: number
 }
@@ -41,12 +44,13 @@ interface SpotifySearchResponse {
 }
 
 interface SpotifyTracksResponse {
+  total?: number
   items: Array<{
     track: {
       id: string
       name: string
       artists: Array<{ name: string }>
-      album: { images: Array<{ url: string }> }
+      album: { id?: string; images: Array<{ url: string }> }
       duration_ms: number
     } | null
   }>
@@ -119,10 +123,16 @@ export async function getPlaylistMeta(
   }
 }
 
-export async function getPlaylistTracks(playlistId: string, accessToken: string): Promise<Track[]> {
+const PAGE_SIZE = 100
+const MAX_PAGES = 10
+
+type PlaylistPage = SpotifyTracksResponse['items']
+
+async function getPlaylistPage(playlistId: string, accessToken: string, offset: number): Promise<{ items: PlaylistPage; total: number }> {
   const url = new URL(`https://api.spotify.com/v1/playlists/${playlistId}/tracks`)
-  url.searchParams.set('limit', '100')
-  url.searchParams.set('fields', 'items(track(id,name,artists,album(images),duration_ms))')
+  url.searchParams.set('limit', String(PAGE_SIZE))
+  url.searchParams.set('offset', String(offset))
+  url.searchParams.set('fields', 'total,items(track(id,name,artists,album(id,images),duration_ms))')
 
   const res = await spotifyFetch(url.toString(), {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -131,13 +141,16 @@ export async function getPlaylistTracks(playlistId: string, accessToken: string)
   if (!res.ok) throw new SpotifyApiError(res.status, await res.text())
 
   const data = await res.json() as SpotifyTracksResponse
+  return { items: data.items, total: data.total ?? data.items.length }
+}
 
-  // Dedupe by track ID first (same entry added twice), then by normalised
-  // title+artist so different versions of the same song (album vs. live, same
-  // name/artist but different IDs) don't both land on a card as look-alike tiles.
+// Dedupe by track ID first (same entry added twice), then by normalised
+// title+artist so different versions of the same song (album vs. live, same
+// name/artist but different IDs) don't both land on a card as look-alike tiles.
+function toTracks(items: PlaylistPage): Track[] {
   const seenIds = new Set<string>()
   const seenNames = new Set<string>()
-  const tracks = data.items
+  return items
     .filter(item => item.track && item.track.id)
     .filter(item => {
       if (seenIds.has(item.track!.id)) return false
@@ -151,9 +164,27 @@ export async function getPlaylistTracks(playlistId: string, accessToken: string)
       id: item.track!.id,
       title: item.track!.name,
       artist: item.track!.artists?.[0]?.name ?? 'Unknown',
+      albumId: item.track!.album.id,
       albumArtUrl: item.track!.album.images[0]?.url ?? '',
       durationMs: item.track!.duration_ms ?? 180_000,
     }))
+}
+
+// The songs a round can draw from. Without a mix, the playlist's order decides it.
+export async function getPlaylistTracks(playlistId: string, accessToken: string, mix?: SongMix): Promise<Track[]> {
+  const first = await getPlaylistPage(playlistId, accessToken, 0)
+  let tracks = toTracks(first.items)
+
+  const wantsWhole = (mix ?? suggestSongMix(tracks)) === 'whole' || tracks.length < 25
+  if (wantsWhole && first.total > PAGE_SIZE) {
+    // Beyond 1000 songs, a random set of pages keeps the request count down
+    // without favouring the start.
+    const offsets = Array.from({ length: Math.ceil(first.total / PAGE_SIZE) - 1 }, (_, i) => (i + 1) * PAGE_SIZE)
+    const rest = await Promise.all(
+      shuffle(offsets).slice(0, MAX_PAGES - 1).map(offset => getPlaylistPage(playlistId, accessToken, offset)),
+    )
+    tracks = toTracks([first, ...rest].flatMap(page => page.items))
+  }
 
   if (tracks.length < 25) throw new InsufficientTracksError(tracks.length)
 

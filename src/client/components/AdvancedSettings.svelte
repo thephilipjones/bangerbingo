@@ -3,6 +3,7 @@
   import type { AudioPreset, StartOffset } from '../lib/api.ts'
   import { patchRoundConfig } from '../lib/api.ts'
   import { writeHostPrefs } from '../lib/hostPrefs.ts'
+  import { estimateGameMinutes } from '../lib/roundConfig.ts'
   import InfoTooltip from './InfoTooltip.svelte'
   import type { TitleRevealDelay } from '../lib/bingo.ts'
 
@@ -14,6 +15,7 @@
   let {
     mode,
     code,
+    playerCount = 1,
     clipDuration,
     startOffset,
     mobilePlayer = false,
@@ -31,6 +33,7 @@
   }: {
     mode: Mode
     code?: string
+    playerCount?: number
     clipDuration: ClipDuration
     startOffset: StartOffset
     mobilePlayer?: boolean
@@ -84,7 +87,7 @@
   ]
 
   const TOOLTIPS: Record<RowKey, string> = {
-    clipDuration: 'How long each song plays before moving on.',
+    clipDuration: 'How long each song plays before moving on. The game time is an estimate for the number of players here.',
     startOffset: 'How far into the song each clip starts. Short songs start earlier so the whole clip fits. Full songs always play from the beginning.',
     titleRevealDelay: 'How long until the song title and artist are revealed.',
     audioPreset: 'Celebration style when someone wins — Hype (loud), Deadpan (dry), Minimal (subtle).',
@@ -263,8 +266,8 @@
 <div class="advanced-settings">
   <section class="option-section">
     <div class="row-header">
-      <h3 class="option-label">Clip Duration</h3>
-      <InfoTooltip label="Clip Duration" text={TOOLTIPS.clipDuration} />
+      <h3 class="option-label">Song Length <span class="estimate">- about {estimateGameMinutes(clipDuration, playerCount)}-minute games</span></h3>
+      <InfoTooltip label="Song Length" text={TOOLTIPS.clipDuration} />
       {#if mode === 'live'}
         {#if savedFlags.clipDuration}
           <p class="saved-pill" role="status">{SAVED_COPY.clipDuration}</p>
@@ -273,7 +276,7 @@
         {/if}
       {/if}
     </div>
-    <div class="pill-group" role="group" aria-label="Clip duration">
+    <div class="pill-group" role="group" aria-label="Song length">
       {#each CLIP_OPTIONS as opt (String(opt.value))}
         <button
           type="button"
@@ -439,6 +442,12 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     margin: 0;
+  }
+
+  .estimate {
+    font-weight: 400;
+    text-transform: none;
+    letter-spacing: normal;
   }
 
   .pill-group {

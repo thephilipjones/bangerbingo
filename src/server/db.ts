@@ -126,8 +126,9 @@ export function getRoomByCode(code: string): Room | undefined {
   return db.prepare('SELECT * FROM rooms WHERE code = ?').get(code) as Room | undefined
 }
 
+// Oldest first.
 export function getPlayedSongs(roomId: string): string[] {
-  return (db.prepare('SELECT track_id FROM played_songs WHERE room_id = ?').all(roomId) as Array<{ track_id: string }>)
+  return (db.prepare('SELECT track_id FROM played_songs WHERE room_id = ? ORDER BY played_at').all(roomId) as Array<{ track_id: string }>)
     .map(r => r.track_id)
 }
 
@@ -140,16 +141,13 @@ export function deleteRoom(code: string): void {
 
 export function recordPlayedSongs(roomId: string, trackIds: string[]): void {
   const stmt = db.prepare(
-    'INSERT OR IGNORE INTO played_songs (room_id, track_id, played_at) VALUES (?, ?, ?)'
+    `INSERT INTO played_songs (room_id, track_id, played_at) VALUES (?, ?, ?)
+     ON CONFLICT(room_id, track_id) DO UPDATE SET played_at = excluded.played_at`
   )
   const now = Date.now()
   for (const trackId of trackIds) {
     stmt.run(roomId, trackId, now)
   }
-}
-
-export function clearPlayedSongs(roomId: string): void {
-  db.prepare('DELETE FROM played_songs WHERE room_id = ?').run(roomId)
 }
 
 export function upsertActiveRoom(code: string, stateJson: string): void {

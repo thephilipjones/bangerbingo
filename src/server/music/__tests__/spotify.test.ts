@@ -107,3 +107,38 @@ describe('getPlaylistTracks', () => {
     await expect(getPlaylistTracks('pl', 'tok')).rejects.toBeInstanceOf(InsufficientTracksError)
   })
 })
+
+describe('getPlaylistTracks on a playlist over 100 songs', () => {
+  function mockPages(total: number, albumSize: number) {
+    return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const offset = Number(new URL(String(input)).searchParams.get('offset'))
+      const items = Array.from({ length: Math.min(100, total - offset) }, (_, i) => {
+        const n = offset + i
+        const item = makeItem(`t${n}`)
+        return { track: { ...item.track, album: { ...item.track.album, id: `album${Math.floor(n / albumSize)}` } } }
+      })
+      return new Response(JSON.stringify({ items, total }), { status: 200 })
+    })
+  }
+
+  it('reads only the first 100 of a mixed playlist', async () => {
+    const spy = mockPages(250, 1)
+    expect(await getPlaylistTracks('pl', 'tok')).toHaveLength(100)
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads all of one that runs album by album, unless told to use the top', async () => {
+    mockPages(250, 13)
+    expect(await getPlaylistTracks('pl', 'tok')).toHaveLength(250)
+    expect(await getPlaylistTracks('pl', 'tok', 'top')).toHaveLength(100)
+  })
+
+  it('reads all of a mixed one when asked, and at most 10 pages', async () => {
+    mockPages(250, 1)
+    expect(await getPlaylistTracks('pl', 'tok', 'whole')).toHaveLength(250)
+    vi.restoreAllMocks()
+    const spy = mockPages(5000, 1)
+    expect(await getPlaylistTracks('pl', 'tok', 'whole')).toHaveLength(1000)
+    expect(spy).toHaveBeenCalledTimes(10)
+  })
+})

@@ -1,13 +1,14 @@
 import { Hono, type Context } from 'hono'
 import crypto from 'node:crypto'
 import WebSocket from 'ws'
-import { createRoom, getRoomsByHost, getRoomByCode, getHostById, getPlayedSongs, recordPlayedSongs, clearPlayedSongs, deleteRoom, setRoomHostName, deleteActiveRoom, clearHostTokens, type Room, type Host } from './db.ts'
+import { createRoom, getRoomsByHost, getRoomByCode, getHostById, getPlayedSongs, recordPlayedSongs, deleteRoom, setRoomHostName, deleteActiveRoom, clearHostTokens, type Room, type Host } from './db.ts'
 import { requireAuth, withFreshToken, type AuthEnv } from './auth.ts'
 import { roomSockets, broadcast, destroyRoom, persistRoomState, CLAIM_PENDING_SENTINEL, type RoundConfig, type ClipDuration, type StartOffset, type TitleRevealDelay, type AudioPreset, type RoundState, type RoomState, type SongHistoryEntry } from './ws.ts'
 import { getPlaylistTracks, SpotifyApiError, type Track } from './music/spotify.ts'
 import { refreshWithRetry } from './refresh.ts'
 import { spotifyFetch } from './spotifyFetch.ts'
-import { buildPool, generateCards } from './game/cards.ts'
+import { generateCards, type Tile } from './game/cards.ts'
+import { chooseNextSong, pickRoundSongs, suggestSongMix, type SongMix } from './game/songMix.ts'
 import { clipWindow, DEFAULT_START_OFFSET, type ClipWindow } from './game/clip.ts'
 
 // ── Win detection ─────────────────────────────────────────────────────────
@@ -514,6 +515,15 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   }, clip.durationMs - elapsedMs)
 }
 
+// Cards of the host and connected guests, so people who left don't steer the songs.
+function presentCards(roomState: RoomState, round: RoundState): Tile[][] {
+  const names = [...roomState.guests].filter(([, ws]) => ws.readyState === WebSocket.OPEN).map(([name]) => name)
+  return [roomState.hostUserId, ...names].flatMap(key => {
+    const card = round.cards.get(key)
+    return card ? [card] : []
+  })
+}
+
 // P2: returns true when playlist is exhausted so callers can reflect that in HTTP response
 function advanceToNext(roomCode: string, roomState: RoomState): boolean {
   const round = roomState.currentRound
@@ -527,6 +537,9 @@ function advanceToNext(roomCode: string, roomState: RoomState): boolean {
     broadcast(roomCode, { type: 'songs:exhausted' })
     return true
   }
+  const { playlist } = round
+  const chosen = chooseNextSong(playlist, nextIndex, presentCards(roomState, round))
+  if (chosen !== nextIndex) [playlist[nextIndex], playlist[chosen]] = [playlist[chosen], playlist[nextIndex]]
   startSong(roomCode, roomState, nextIndex)
   return false
 }
@@ -639,7 +652,7 @@ async function startRound(
 ): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
   let tracks
   try {
-    tracks = await getPlaylistTracks(config.playlistId, host.access_token)
+    tracks = await getPlaylistTracks(config.playlistId, host.access_token, config.songMix)
   } catch (err: unknown) {
     if (err instanceof Error && err.name === 'InsufficientTracksError') {
       return { ok: false, status: 422, message: err.message }
@@ -650,24 +663,10 @@ async function startRound(
     throw err
   }
 
-  // Story 13-8: exclude previously-played songs (hard filter, not downrank).
-  // If that leaves <=25 unique tracks, auto-reset the room's played history
-  // and notify the host inline. A playlist with <25 unique tracks at all
-  // still errors out — reset cannot manufacture tracks.
-  // Then cap the round pool at 50; if fewer than 50 remain, use all of them.
-  let excluded = new Set(getPlayedSongs(code))
-  // Story 13-10: first-round-of-session signal. Compute BEFORE any auto-reset
-  // so a mid-session cycle-reset doesn't accidentally re-arm the round-1 pause.
-  const isFirstRound = excluded.size === 0
-  let pool = buildPool(tracks, excluded)
-  let didReset = false
-  if (pool.length <= 25) {
-    clearPlayedSongs(code)
-    excluded = new Set()
-    pool = buildPool(tracks, excluded)
-    didReset = true
-  }
-  pool = pool.slice(0, 50)
+  const playedIds = getPlayedSongs(code)
+  // Story 13-10: first-round-of-session signal.
+  const isFirstRound = playedIds.length === 0
+  const { songs: pool, repeats } = pickRoundSongs(tracks, playedIds, config.songMix ?? suggestSongMix(tracks))
 
   const hostKey = host.user_id
   const guestKeys = Array.from(roomState.guests.keys())
@@ -719,7 +718,7 @@ async function startRound(
 
   persistRoomState(code)
 
-  if (didReset) sendHostInfo(roomState, 'Played history reset — playlist fully cycled.')
+  if (repeats > 0) sendHostInfo(roomState, 'Running low on new songs, so some from earlier are back.')
 
   return { ok: true }
 }
@@ -746,6 +745,7 @@ async function startContinuousRound(
   const nextRoundNumber = (roomState.currentRound?.roundNumber ?? base.roundNumber) + 1
   const config: RoundConfig = {
     playlistId: base.playlistId,
+    songMix: base.songMix,
     clipDuration: base.clipDuration,
     startOffset: base.startOffset,
     titleRevealDelay: base.titleRevealDelay,
@@ -769,6 +769,7 @@ roomsRouter.post('/rooms/:code/round', requireAuth, async (ctx) => {
   if (!body) return ctx.json({ message: 'Invalid request body' }, 400)
 
   const { playlistId, clipDuration, titleRevealDelay, hostName } = body
+  const songMix: SongMix | undefined = body.songMix
   const startOffset: StartOffset = body.startOffset ?? DEFAULT_START_OFFSET
   const audioPreset: AudioPreset = body.audioPreset ?? 'minimal'
   const allowCasualMode: boolean = typeof body.allowCasualMode === 'boolean' ? body.allowCasualMode : false
@@ -777,6 +778,8 @@ roomsRouter.post('/rooms/:code/round', requireAuth, async (ctx) => {
     return ctx.json({ message: 'playlistId is required' }, 400)
   if (!/^[A-Za-z0-9]{20,30}$/.test(playlistId))
     return ctx.json({ message: 'Invalid playlist ID' }, 400)
+  if (songMix !== undefined && songMix !== 'top' && songMix !== 'whole')
+    return ctx.json({ message: 'Invalid songMix' }, 400)
   if (!isValidClipDuration(clipDuration))
     return ctx.json({ message: 'Invalid clipDuration' }, 400)
   if (!isValidStartOffset(startOffset))
@@ -810,7 +813,7 @@ roomsRouter.post('/rooms/:code/round', requireAuth, async (ctx) => {
       ? roomState.pendingRound.roundNumber + 1
       : 1
 
-  const roundConfig: RoundConfig = { playlistId, clipDuration, startOffset, titleRevealDelay, roundNumber, audioPreset, allowCasualMode }
+  const roundConfig: RoundConfig = { playlistId, songMix, clipDuration, startOffset, titleRevealDelay, roundNumber, audioPreset, allowCasualMode }
 
   const freshHost = await withFreshToken(host)
   if (!freshHost) return ctx.json({ message: 'Spotify authentication degraded — please re-authenticate' }, 503)

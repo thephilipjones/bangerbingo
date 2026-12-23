@@ -3,7 +3,8 @@ import type { TitleRevealDelay } from './bingo.ts'
 
 const STORAGE_KEY = 'bb:host-prefs:v1'
 const SCHEMA_VERSION = 1
-export const DEFAULT_START_OFFSET: StartOffset = 60
+export const DEFAULT_START_OFFSET: StartOffset = 30
+export const DEFAULT_CLIP_DURATION = 45
 
 export interface HostPrefs {
   clipDuration: number | 'full'
@@ -65,7 +66,7 @@ export function readHostPrefs(): HostPrefs | null {
 export function writeHostPrefs(partial: Partial<HostPrefs>): void {
   if (typeof localStorage === 'undefined') return
   const current = readHostPrefs() ?? {
-    clipDuration: 30,
+    clipDuration: DEFAULT_CLIP_DURATION,
     startOffset: DEFAULT_START_OFFSET,
     titleRevealDelay: 10,
     audioPreset: 'minimal' as AudioPreset,

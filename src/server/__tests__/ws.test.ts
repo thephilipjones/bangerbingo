@@ -719,12 +719,11 @@ describe('Late-join includes songHistory', () => {
 // ── host:info (Story 13-8) ────────────────────────────────────────────────
 
 describe('host:info delivery', () => {
-  it('host receives host:info message with message text when round-start auto-resets played history', async () => {
+  it('host receives host:info message with message text when a round has to reuse played songs', async () => {
     seedHost('host_1')
     createRoom('AAAA', 'host_1')
 
-    // 30 total tracks; seed 10 as already played so only 20 fresh remain —
-    // below the 25 threshold, which triggers clearPlayedSongs + host:info.
+    // 30 total tracks with 10 already played, so the round needs some of them again.
     const spotifyModule = await import('../music/spotify.ts')
     vi.spyOn(spotifyModule, 'getPlaylistTracks').mockResolvedValue(
       Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, title: `S${i}`, artist: `A${i}`, albumArtUrl: '', durationMs: 180_000 }))

@@ -8,7 +8,8 @@ import { getRoomByCode, getHostById, upsertActiveRoom, deleteActiveRoom, getAllA
 import { runCasualModeSweep, replayAutoMarksToSocket } from './rooms.ts'
 import type { Track } from './music/spotify.ts'
 import { generateCard, type Tile } from './game/cards.ts'
-import { DEFAULT_START_OFFSET, type ClipWindow } from './game/clip.ts'
+import { LEGACY_START_OFFSET, type ClipWindow } from './game/clip.ts'
+import type { SongMix } from './game/songMix.ts'
 import { startHeartbeat, stopHeartbeat, recordPong } from './heartbeat.ts'
 
 // ── Round config types ─────────────────────────────────────────────────────
@@ -20,6 +21,7 @@ export type AudioPreset = 'hype' | 'deadpan' | 'minimal'
 
 export interface RoundConfig {
   playlistId: string
+  songMix?: SongMix // absent = decided from the playlist's order
   clipDuration: ClipDuration
   startOffset: StartOffset
   titleRevealDelay: TitleRevealDelay
@@ -198,7 +200,7 @@ export function rehydrateRooms(): void {
       hostUserId: snap.hostUserId,
       hostHasEverConnected: true,
       guests: new Map(),
-      pendingRound: snap.pendingRound && { startOffset: DEFAULT_START_OFFSET, ...snap.pendingRound },
+      pendingRound: snap.pendingRound && { startOffset: LEGACY_START_OFFSET, ...snap.pendingRound },
       activeDeviceId: snap.activeDeviceId ?? snap.sdkDeviceId,
       activeDeviceType: snap.activeDeviceType,
       browserSdkDeviceId: snap.browserSdkDeviceId,
@@ -212,12 +214,12 @@ export function rehydrateRooms(): void {
         return {
           ...snapRound,
           config: {
-            startOffset: DEFAULT_START_OFFSET,
+            startOffset: LEGACY_START_OFFSET,
             ...snapRound.config,
             audioPreset: snapRound.config?.audioPreset ?? 'minimal',
           },
           roundStartPayload: {
-            startOffset: DEFAULT_START_OFFSET,
+            startOffset: LEGACY_START_OFFSET,
             ...snapRound.roundStartPayload,
             audioPreset: snapRound.roundStartPayload?.audioPreset ?? 'minimal',
           },

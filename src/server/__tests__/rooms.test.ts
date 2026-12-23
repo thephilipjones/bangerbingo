@@ -769,7 +769,7 @@ describe('POST /api/rooms/:code/round — card generation', () => {
   // Story 13-8 — previously-played excluded from pool + playlist
   it('round-start excludes previously-played tracks from card pool and round playlist', async () => {
     const spotifyModule = await import('../music/spotify.ts')
-    vi.spyOn(spotifyModule, 'getPlaylistTracks').mockResolvedValue(makeTracks(40))
+    vi.spyOn(spotifyModule, 'getPlaylistTracks').mockResolvedValue(makeTracks(50))
 
     seedHost()
     await seedRoom()
@@ -798,19 +798,23 @@ describe('POST /api/rooms/:code/round — card generation', () => {
     }
   })
 
-  // Story 13-8 — auto-reset when fresh pool < 25
-  it('round-start auto-resets played_songs when fresh pool < 25 and emits host:info', async () => {
+  it('fills a short round with the longest-ago songs, keeps the history, and tells the host', async () => {
     const spotifyModule = await import('../music/spotify.ts')
-    vi.spyOn(spotifyModule, 'getPlaylistTracks').mockResolvedValue(makeTracks(30))
+    vi.spyOn(spotifyModule, 'getPlaylistTracks').mockResolvedValue(makeTracks(50))
 
     seedHost()
     await seedRoom()
 
-    // Seed played_songs so only 4 fresh tracks remain (< 25 → triggers reset).
+    // 40 unplayed songs, so 5 of the 10 played ones are needed.
     const { recordPlayedSongs, getPlayedSongs } = await import('../db.ts')
-    const preplayed = Array.from({ length: 26 }, (_, i) => `track_${i}`)
-    recordPlayedSongs('ABCD', preplayed)
-    expect(getPlayedSongs('ABCD').length).toBe(26)
+    const now = vi.spyOn(Date, 'now')
+    for (let i = 0; i < 10; i++) {
+      now.mockReturnValue(1000 + i)
+      recordPlayedSongs('ABCD', [`track_${i}`])
+    }
+    now.mockReturnValue(2000)
+    recordPlayedSongs('ABCD', ['track_0']) // played again, so now the most recent
+    now.mockRestore()
 
     const hostWs = makeMockWs()
     roomSockets.get('ABCD')!.host = hostWs as unknown as WebSocket
@@ -823,19 +827,32 @@ describe('POST /api/rooms/:code/round — card generation', () => {
     })
     expect(res.status).toBe(200)
 
-    // played_songs was cleared before the round was built.
-    expect(getPlayedSongs('ABCD')).toEqual([])
+    const ids = roomSockets.get('ABCD')!.currentRound!.playlist.map(t => t.id)
+    expect(ids).toHaveLength(45)
+    const played = Array.from({ length: 10 }, (_, i) => `track_${i}`)
+    expect(played.filter(id => ids.includes(id))).toEqual(['track_1', 'track_2', 'track_3', 'track_4', 'track_5'])
+    expect(getPlayedSongs('ABCD')).toHaveLength(10)
 
-    // Round started with a full 30-track pool (no exclusions).
-    const roomState = roomSockets.get('ABCD')!
-    expect(roomState.currentRound!.playlist.length).toBe(30)
-
-    // host:info toast delivered on the host socket.
-    const msgs = hostWs.getSent()
-    const info = msgs.find(m => m.type === 'host:info')
-    expect(info).toBeDefined()
+    const info = hostWs.getSent().find(m => m.type === 'host:info')
     expect(typeof info!.message).toBe('string')
     expect(info!.autoDismissMs).toBe(6000)
+  })
+
+  it('stores the chosen song mix, passes it to the playlist fetch, and rejects unknown ones', async () => {
+    const spotifyModule = await import('../music/spotify.ts')
+    const fetchTracks = vi.spyOn(spotifyModule, 'getPlaylistTracks').mockResolvedValue(makeTracks(50))
+    seedHost()
+    await seedRoom()
+    const app = makeApp()
+    const start = (songMix: unknown) => app.request('/api/rooms/ABCD/round', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...validPayload, songMix }),
+    })
+    expect((await start('shuffled')).status).toBe(400)
+    expect((await start('whole')).status).toBe(200)
+    expect(fetchTracks.mock.calls.at(-1)![2]).toBe('whole')
+    expect(roomSockets.get('ABCD')!.pendingRound!.songMix).toBe('whole')
   })
 
   // Story 13-8 — <25 unique tracks at all still errors
@@ -892,6 +909,35 @@ function seedActiveRound(code = 'ABCD', clipDuration: ClipDuration = 30, titleRe
   roomState.currentRound = round
   return round
 }
+
+describe('dry-spell guard', () => {
+  beforeEach(() => { initDb(':memory:'); roomSockets.clear(); vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  const tile = (trackId: string) => ({ trackId, title: '', artist: '', albumArtUrl: '' })
+
+  async function nextAfterTwoMisses(guestReadyState: number) {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    const round = seedActiveRound()
+    round.currentSongIndex = 1
+    round.cards.set('host_1', [tile('track_1')])
+    round.cards.set('Alice', [tile('track_7')])
+    roomState.guests.set('Alice', { readyState: guestReadyState, send() {} } as unknown as WebSocket)
+    await makeApp().request('/api/rooms/ABCD/round/next', { method: 'POST', headers: { Cookie: sessionCookie() } })
+    expect(new Set(round.playlist.map(t => t.id)).size).toBe(10)
+    return round.songHistory.at(-1)!.trackId
+  }
+
+  it('brings a waiting player one of their songs', async () => {
+    expect(await nextAfterTwoMisses(WebSocket.OPEN)).toBe('track_7')
+  })
+
+  it('ignores players who have left', async () => {
+    expect(await nextAfterTwoMisses(WebSocket.CLOSED)).toBe('track_2')
+  })
+})
 
 // ── POST /api/rooms/:code/round/play ──────────────────────────────────────
 
@@ -4539,16 +4585,16 @@ describe('start point', () => {
     expect(round().currentSongIndex).toBe(1)
   })
 
-  it('defaults to 60s in when the client sends no start point', async () => {
+  it('defaults to 30s in when the client sends no start point', async () => {
     await startRound()
-    expect(round().config.startOffset).toBe(60)
+    expect(round().config.startOffset).toBe(30)
   })
 
   it.each([-1, 10, 45, '30', null, 'full'])('rejects start point %j', async (startOffset) => {
     if (startOffset !== null) expect((await startRound({ startOffset })).status).toBe(400)
     await startRound()
     expect((await call('round-config', { startOffset }, 'PATCH')).status).toBe(400)
-    expect(round().config.startOffset).toBe(60)
+    expect(round().config.startOffset).toBe(30)
   })
 
   it('a mid-song change waits for the next song, even through pause and resume', async () => {

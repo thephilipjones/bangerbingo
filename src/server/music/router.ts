@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { requireAuth, withFreshToken, type AuthEnv } from '../auth.ts'
 import { PRESETS } from './presets.ts'
 import { searchPlaylists, getPlaylistTracks, getPlaylistMeta, SpotifyApiError, InsufficientTracksError } from './spotify.ts'
+import { suggestSongMix } from '../game/songMix.ts'
 
 export const musicRouter = new Hono<AuthEnv>()
 
@@ -57,11 +58,11 @@ musicRouter.get('/music/tracks/:playlistId', requireAuth, async (ctx) => {
 
   try {
     const [tracks, meta] = await Promise.all([
-      getPlaylistTracks(playlistId, freshHost.access_token),
+      getPlaylistTracks(playlistId, freshHost.access_token, 'top'),
       getPlaylistMeta(playlistId, freshHost.access_token)
         .catch(() => ({ name: 'Pasted playlist', owner: '', trackCount: 0 })),
     ])
-    return ctx.json({ name: meta.name, owner: meta.owner, trackCount: meta.trackCount || tracks.length })
+    return ctx.json({ name: meta.name, owner: meta.owner, trackCount: meta.trackCount || tracks.length, suggestedMix: suggestSongMix(tracks) })
   } catch (err) {
     if (err instanceof InsufficientTracksError) {
       return ctx.json({ message: err.message }, 422)

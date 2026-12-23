@@ -200,4 +200,14 @@ describe('AdvancedSettings — live mode', () => {
     expect(getByRole('button', { name: 'Beginning' }).getAttribute('aria-pressed')).toBe('true')
     expect((getByRole('button', { name: '45s' }) as HTMLButtonElement).disabled).toBe(false)
   })
+
+  it('shows the expected game length and updates it with the song length', async () => {
+    const { default: AdvancedSettings } = await import('../components/AdvancedSettings.svelte')
+    const props = { mode: 'pre-round' as const, playerCount: 4, startOffset: 30 as const, titleRevealDelay: 5 as const, audioPreset: 'minimal' as const, allowCasualMode: false }
+    const { getByRole, rerender } = render(AdvancedSettings, { ...props, clipDuration: 30 })
+    const heading = () => getByRole('heading', { name: /Song Length/ }).textContent
+    expect(heading()).toBe('Song Length - about 10-minute games')
+    await rerender({ ...props, clipDuration: 45 })
+    expect(heading()).toBe('Song Length - about 15-minute games')
+  })
 })

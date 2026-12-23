@@ -66,8 +66,12 @@ export async function disconnectSpotify(): Promise<void> {
 export type StartOffset = 0 | 15 | 30 | 60 // seconds into the song
 export type AudioPreset = 'hype' | 'deadpan' | 'minimal'
 
+// 'top' = the first 100 songs; 'whole' = the entire playlist.
+export type SongMix = 'top' | 'whole'
+
 export interface StartRoundPayload {
   playlistId: string
+  songMix?: SongMix
   clipDuration: number | 'full'
   startOffset?: StartOffset
   titleRevealDelay: number | null

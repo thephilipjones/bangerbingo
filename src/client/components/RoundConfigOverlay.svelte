@@ -9,10 +9,10 @@
   import { cubicOut } from 'svelte/easing'
   import { X, ArrowRight, CaretRight, Info } from 'phosphor-svelte'
   import { startRound } from '../lib/api.ts'
-  import type { AudioPreset, StartOffset } from '../lib/api.ts'
+  import type { AudioPreset, SongMix, StartOffset } from '../lib/api.ts'
   import type { TitleRevealDelay } from '../lib/bingo.ts'
   import { validateHostName, buildStartRoundPayload } from '../lib/roundConfig.ts'
-  import { DEFAULT_START_OFFSET, readHostPrefs, writeHostPrefs } from '../lib/hostPrefs.ts'
+  import { DEFAULT_CLIP_DURATION, DEFAULT_START_OFFSET, readHostPrefs, writeHostPrefs } from '../lib/hostPrefs.ts'
   import AdvancedSettings from './AdvancedSettings.svelte'
   import { useOverlay } from '../lib/useOverlay.svelte.ts'
   import { isMobileHost } from '../lib/isMobileHost.ts'
@@ -54,7 +54,7 @@
 
   let audioPreset = $state<AudioPreset>('minimal')
   let allowCasualMode = $state(false)
-  let clipDuration = $state<ClipDuration>(30)
+  let clipDuration = $state<ClipDuration>(DEFAULT_CLIP_DURATION)
   let startOffset = $state<StartOffset>(DEFAULT_START_OFFSET)
   let titleRevealDelay = $state<TitleRevealDelay>(10)
 
@@ -62,6 +62,7 @@
     code,
     initialHostName,
     roundActive = false,
+    playerCount = 1,
     mobilePlayer = isMobileHost(),
     topOffset,
     onClose,
@@ -71,6 +72,7 @@
     code: string
     initialHostName: string | null
     roundActive?: boolean
+    playerCount?: number
     mobilePlayer?: boolean
     topOffset?: number
     onClose: () => void
@@ -315,6 +317,33 @@
 
   const selectedSource = $derived(selectedPlaylist?.id ?? null)
 
+  // ── Song mix ───────────────────────────────────────────────────────────────
+
+  // Offered only for playlists over 100 songs. Until the host picks one, the
+  // server makes the same choice shown here, so a failed lookup costs nothing.
+  const TOP_COUNT = 100
+  const MIX_OPTIONS: { value: SongMix; label: string }[] = [
+    { value: 'top', label: `Top ${TOP_COUNT}` },
+    { value: 'whole', label: 'Whole playlist' },
+  ]
+  let mixInfo = $state<{ trackCount: number; mix: SongMix; touched: boolean } | null>(null)
+
+  $effect(() => {
+    const id = selectedSource
+    mixInfo = null
+    if (!id) return
+    let stale = false
+    void (async () => {
+      try {
+        const res = await fetch(`/api/music/tracks/${id}`)
+        if (!res.ok) return
+        const { trackCount, suggestedMix } = await res.json() as { trackCount: number; suggestedMix: SongMix }
+        if (!stale && trackCount > TOP_COUNT) mixInfo = { trackCount, mix: suggestedMix, touched: false }
+      } catch { /* the server decides */ }
+    })()
+    return () => { stale = true }
+  })
+
   // ── Start round ────────────────────────────────────────────────────────────
 
   let submitting = $state(false)
@@ -346,6 +375,7 @@
         audioPreset,
         allowCasualMode,
         startOffset,
+        mixInfo?.touched ? mixInfo.mix : null,
       )
       await startRound(code, payload)
       writeHostPrefs({ clipDuration, startOffset, titleRevealDelay, audioPreset, allowCasualMode })
@@ -519,6 +549,23 @@
         </div>
       </div>
 
+      {#if mixInfo}
+        <section class="option-section">
+          <h3 class="option-label">Song Mix <span class="option-hint">- {mixInfo.trackCount} songs</span></h3>
+          <div class="mix-group" role="group" aria-label="Song mix">
+            {#each MIX_OPTIONS as opt (opt.value)}
+              <button
+                type="button"
+                class="mix-btn"
+                class:selected={mixInfo.mix === opt.value}
+                aria-pressed={mixInfo.mix === opt.value}
+                onclick={() => { if (mixInfo) mixInfo = { ...mixInfo, mix: opt.value, touched: true } }}
+              >{opt.label}</button>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
       <details class="advanced-details">
         <summary class="advanced-summary">
           <span>Settings</span>
@@ -527,6 +574,7 @@
         <div class="advanced-body">
           <AdvancedSettings
             mode="pre-round"
+            {playerCount}
             {clipDuration}
             {startOffset}
             {mobilePlayer}
@@ -901,6 +949,36 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
   }
+
+  h3.option-label { margin: 0; }
+
+  .option-hint {
+    font-weight: 400;
+    text-transform: none;
+    letter-spacing: normal;
+  }
+
+  .mix-group {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.5rem;
+  }
+
+  .mix-btn {
+    min-height: 44px;
+    background: var(--bg-2);
+    border: var(--rule-thin) solid var(--rule);
+    color: var(--fg);
+    cursor: pointer;
+    font-size: 0.9rem;
+  }
+
+  .mix-btn.selected {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+  }
+  .mix-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   /* Advanced settings disclosure */
   .advanced-details {

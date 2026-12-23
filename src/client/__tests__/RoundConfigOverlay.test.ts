@@ -295,4 +295,38 @@ describe('RoundConfigOverlay (DOM)', () => {
     await fireEvent.click(getByRole('button', { name: /Start Round/i }))
     expect(vi.mocked(api.startRound).mock.calls[0][1]).toMatchObject({ startOffset: 0 })
   })
+
+  describe('song mix', () => {
+    async function pick(meta: object) {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) => ({
+        ok: true, status: 200,
+        json: async () => url.includes('/api/music/tracks/') ? meta : [{ name: '80s Pop', description: '', playlistId: 'pl_80s' }],
+      })))
+      const { default: RoundConfigOverlay } = await import('../components/RoundConfigOverlay.svelte')
+      const view = render(RoundConfigOverlay, { code: 'ABCD', initialHostName: 'Sarah', onClose: vi.fn(), onStarted: vi.fn() })
+      await fireEvent.click(await view.findByText('80s Pop'))
+      return view
+    }
+    async function startedPayload(view: Awaited<ReturnType<typeof pick>>) {
+      const { startRound } = await import('../lib/api.ts')
+      await fireEvent.click(view.getByRole('button', { name: /Start Round/i }))
+      return vi.mocked(startRound).mock.calls.at(-1)![1]
+    }
+
+    it('preselects the suggestion for a long playlist and sends only a changed choice', async () => {
+      const view = await pick({ name: 'Taylor', owner: 'x', trackCount: 243, suggestedMix: 'whole' })
+      const whole = await view.findByRole('button', { name: 'Whole playlist' })
+      expect(whole.getAttribute('aria-pressed')).toBe('true')
+      expect('songMix' in await startedPayload(view)).toBe(false)
+
+      await fireEvent.click(view.getByRole('button', { name: 'Top 100' }))
+      expect(await startedPayload(view)).toMatchObject({ songMix: 'top' })
+    })
+
+    it('is not offered at 100 songs or fewer', async () => {
+      const view = await pick({ name: 'Short', owner: 'x', trackCount: 100, suggestedMix: 'top' })
+      await new Promise(r => setTimeout(r, 0))
+      expect(view.queryByRole('group', { name: 'Song mix' })).toBeNull()
+    })
+  })
 })

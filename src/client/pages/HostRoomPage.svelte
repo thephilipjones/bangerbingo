@@ -858,6 +858,7 @@
     {code}
     initialHostName={hostName}
     roundActive={game.tiles.length > 0 && game.winData === null}
+    playerCount={game.playerCount}
     {mobilePlayer}
     onClose={() => { isRoundConfigOpen = false }}
     onStarted={(name) => {
@@ -875,6 +876,7 @@
     onStartNewRound={handleStartNewRound}
     onHostManagement={handleSessionEnd}
     roundActive={game.tiles.length > 0}
+    playerCount={game.playerCount}
     clipDuration={game.clipDuration}
     startOffset={game.startOffset}
     {mobilePlayer}

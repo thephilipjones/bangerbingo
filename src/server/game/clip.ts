@@ -1,7 +1,8 @@
 import type { Track } from '../music/spotify.ts'
 import type { RoundConfig, StartOffset } from '../ws.ts'
 
-export const DEFAULT_START_OFFSET: StartOffset = 60 // seconds; the fixed value before it was a setting
+export const DEFAULT_START_OFFSET: StartOffset = 30 // seconds
+export const LEGACY_START_OFFSET: StartOffset = 60 // the fixed value before it was a setting
 const TRACK_TAIL_MS = 1_000 // end this far before the track does, to pre-empt Spotify autoplay
 const DEFAULT_TRACK_DURATION_MS = 180_000 // rehydrated pre-13-9 playlists predate Track.durationMs
 

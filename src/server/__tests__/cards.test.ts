@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { buildPool, generateCard, generateCards } from '../game/cards.ts'
+import { generateCard, generateCards } from '../game/cards.ts'
 import type { Track } from '../music/spotify.ts'
 
 function makeTracks(n: number): Track[] {
@@ -11,33 +11,6 @@ function makeTracks(n: number): Track[] {
     durationMs: 180000,
   }))
 }
-
-describe('buildPool', () => {
-  it('returns all tracks when no excluded ids', () => {
-    const tracks = makeTracks(30)
-    const pool = buildPool(tracks, new Set())
-    expect(pool).toHaveLength(30)
-    const ids = pool.map(t => t.id)
-    expect(ids.sort()).toEqual(tracks.map(t => t.id).sort())
-  })
-
-  it('excludes tracks from excludedIds', () => {
-    const tracks = makeTracks(10)
-    const excluded = new Set(['track_5', 'track_6'])
-    const pool = buildPool(tracks, excluded)
-    expect(pool).toHaveLength(8)
-    const ids = new Set(pool.map(t => t.id))
-    expect(ids.has('track_5')).toBe(false)
-    expect(ids.has('track_6')).toBe(false)
-  })
-
-  it('returns empty pool when every track is excluded', () => {
-    const tracks = makeTracks(5)
-    const excluded = new Set(tracks.map(t => t.id))
-    const pool = buildPool(tracks, excluded)
-    expect(pool).toHaveLength(0)
-  })
-})
 
 describe('generateCard', () => {
   it('returns exactly 25 tiles', () => {

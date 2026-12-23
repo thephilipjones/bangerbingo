@@ -15,7 +15,7 @@ import {
 } from './bingo.ts'
 import type { ClientTile, Tile, TitleRevealDelay } from './bingo.ts'
 import { applyPlayerEvent } from './ws.ts'
-import { DEFAULT_START_OFFSET, isValidClipDuration, isValidStartOffset, isValidTitleRevealDelay, isValidAudioPreset } from './hostPrefs.ts'
+import { DEFAULT_CLIP_DURATION, DEFAULT_START_OFFSET, isValidClipDuration, isValidStartOffset, isValidTitleRevealDelay, isValidAudioPreset } from './hostPrefs.ts'
 
 export const WIN_LINES: number[][] = [
   [0,1,2,3,4], [5,6,7,8,9], [10,11,12,13,14], [15,16,17,18,19], [20,21,22,23,24],
@@ -73,7 +73,7 @@ export function createGameState({
 }) {
   let tiles = $state<ClientTile[]>([])
   let roundConfig = $state<{ titleRevealDelay: TitleRevealDelay } | null>(null)
-  let clipDuration = $state<ClipDuration>(30)
+  let clipDuration = $state<ClipDuration>(DEFAULT_CLIP_DURATION)
   let startOffset = $state<StartOffset>(DEFAULT_START_OFFSET)
   let audioPreset = $state<AudioPreset>('minimal')
   let winData = $state<WinData | null>(null)
@@ -161,7 +161,7 @@ export function createGameState({
       nopeIndex = null
       const card = data.card as Tile[]
       roundConfig = { titleRevealDelay: data.titleRevealDelay as TitleRevealDelay }
-      clipDuration = (data.clipDuration as ClipDuration | undefined) ?? 30
+      clipDuration = (data.clipDuration as ClipDuration | undefined) ?? DEFAULT_CLIP_DURATION
       startOffset = (data.startOffset as StartOffset | undefined) ?? DEFAULT_START_OFFSET
       audioPreset = (data.audioPreset as AudioPreset | undefined) ?? 'minimal'
       allowCasualMode = (data.allowCasualMode as boolean | undefined) ?? false
