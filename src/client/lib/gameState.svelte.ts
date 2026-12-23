@@ -23,6 +23,10 @@ export const WIN_LINES: number[][] = [
   [0,6,12,18,24], [4,8,12,16,20],
 ]
 
+const CLAIM_RETRY_MS = 3000
+// On a dead connection the request can hang for minutes.
+const CLAIM_TIMEOUT_MS = 10_000
+
 export type HistoryEntry = {
   trackId: string
   title: string
@@ -79,6 +83,9 @@ export function createGameState({
   let winData = $state<WinData | null>(null)
   let isClaiming = $state(false)
   let hasAutoClaimedThisRound = false
+  // Plain variables: the pages call handleBingoClick from an $effect
+  let claimRequest: AbortController | undefined
+  let claimRetryTimer: ReturnType<typeof setTimeout> | undefined
   let songHistory = $state<HistoryEntry[]>([])
   const playedTrackIds = $derived(new Set(songHistory.map(e => e.trackId)))
   const hasBingo = $derived(
@@ -125,28 +132,49 @@ export function createGameState({
     onTileMark?.(tiles)
   }
 
+  /** Drops any pending retry and ignores the answer to a claim still in flight. */
+  function abandonClaim() {
+    clearTimeout(claimRetryTimer)
+    claimRequest?.abort()
+    claimRequest = undefined
+  }
+
   async function handleBingoClick() {
+    // Read before the guard so the pages' $effect re-runs whenever the tiles change
+    const claimedTileIds = tiles
+      .filter(t => t.state === 'marked' || t.state === 'free')
+      .map(t => t.free ? 'FREE' : t.trackId)
     if (hasAutoClaimedThisRound) return
     const playerName = getPlayerName()
     if (!playerName) return
     hasAutoClaimedThisRound = true
     isClaiming = true
-    const claimedTileIds = tiles
-      .filter(t => t.state === 'marked' || t.state === 'free')
-      .map(t => t.free ? 'FREE' : t.trackId)
+    const request = new AbortController()
+    claimRequest = request
+    const timeout = setTimeout(() => request.abort(), CLAIM_TIMEOUT_MS)
+    let status: number | null = null
     try {
       const res = await fetch(`/api/rooms/${code}/round/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ playerName, claimedTileIds }),
+        signal: request.signal,
       })
-      if (res.status !== 200) {
+      status = res.status
+    } catch { /* no answer: retried below */ }
+    clearTimeout(timeout)
+    if (claimRequest !== request) return
+    claimRequest = undefined
+    if (status === 200) return
+    isClaiming = false
+    if ((status === null || status >= 500) && hasBingo) {
+      // The guard stays set during the wait, so tile changes can't claim early
+      claimRetryTimer = setTimeout(() => {
         hasAutoClaimedThisRound = false
-        isClaiming = false
-      }
-    } catch {
+        if (hasBingo) handleBingoClick()
+      }, CLAIM_RETRY_MS)
+    } else {
       hasAutoClaimedThisRound = false
-      isClaiming = false
     }
   }
 
@@ -166,10 +194,12 @@ export function createGameState({
       startOffset = (data.startOffset as StartOffset | undefined) ?? DEFAULT_START_OFFSET
       audioPreset = (data.audioPreset as AudioPreset | undefined) ?? 'minimal'
       allowCasualMode = (data.allowCasualMode as boolean | undefined) ?? false
-      casualModePlayers = new Set()
       catchUpToastCount = null
       catchUpToastId = null
       winData = null
+      // Also on a reconnect resending this round: a claim sent before the drop may
+      // never be answered, and the server refuses a duplicate harmlessly.
+      abandonClaim()
       isClaiming = false
       hasAutoClaimedThisRound = false
       const rawHistory = (data.songHistory as HistoryEntry[] | undefined) ?? []
@@ -252,6 +282,7 @@ export function createGameState({
         tiles = finishReveal(tiles, data.trackId as string)
       }, 300)
     } else if (data.type === 'round:win') {
+      abandonClaim()
       tiles = applyWinPath(tiles, data.winningTileIds as string[])
       isClaiming = false
       winData = {
@@ -268,7 +299,8 @@ export function createGameState({
     } else if (data.type === 'player:renamed') {
       const oldName = data.oldName as string
       const newName = data.newName as string
-      players = players.map(p => p === oldName ? newName : p)
+      players = [...new Set(players.map(p => p === oldName ? newName : p))]
+      if (winData?.winnerName === oldName) winData = { ...winData, winnerName: newName }
       if (winsByName[oldName] !== undefined) {
         const wins = winsByName[oldName]
         const next = { ...winsByName }
@@ -293,6 +325,7 @@ export function createGameState({
    * Does not clear winData — the win overlay stays visible until dismissed or next round:start.
    */
   function resetRound() {
+    abandonClaim()
     clearTimeout(nopeTimer)
     nopeIndex = null
     tiles = []
@@ -300,6 +333,7 @@ export function createGameState({
   }
 
   function cleanup() {
+    abandonClaim()
     clearTimeout(revealTimer)
     clearTimeout(nopeTimer)
   }

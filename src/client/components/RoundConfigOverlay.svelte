@@ -9,7 +9,7 @@
   import { cubicOut } from 'svelte/easing'
   import { X, ArrowRight, CaretRight, Info, TreeEvergreen } from 'phosphor-svelte'
   import { startRound } from '../lib/api.ts'
-  import type { AudioPreset, SongMix, StartOffset } from '../lib/api.ts'
+  import type { AudioPreset, SongMix, StartOffset, StartRoundError } from '../lib/api.ts'
   import type { TitleRevealDelay } from '../lib/bingo.ts'
   import { validateHostName, buildStartRoundPayload } from '../lib/roundConfig.ts'
   import { DEFAULT_CLIP_DURATION, DEFAULT_START_OFFSET, readHostPrefs, writeHostPrefs } from '../lib/hostPrefs.ts'
@@ -200,6 +200,13 @@
           if (res.status === 404 || res.status === 401) {
             searchError =
               "Couldn't load this playlist. Is it set to Public in Spotify? (Private playlists can't be read.)"
+            return
+          }
+          if (res.status === 422) {
+            // e.g. too few songs: the server says why.
+            const body = await res.json().catch(() => null) as { message?: string } | null
+            if (seq !== searchSeq) return
+            searchError = body?.message || 'Failed to load. Try again.'
             return
           }
           if (!res.ok) {
@@ -396,6 +403,11 @@
       writeHostPrefs({ clipDuration, startOffset, titleRevealDelay, audioPreset, allowCasualMode })
       onStarted(nameResult.trimmed)
     } catch (err) {
+      // Nothing was saved, so the name field has to stay.
+      if (err instanceof Error && (err as StartRoundError).code === 'name_taken') {
+        hostNameError = err.message
+        return
+      }
       sourceError = err instanceof Error ? err.message : 'Failed to start round'
       // Server persists host_name before the Spotify fetch, so if we submitted a name
       // it's almost certainly already saved even though startRound failed. Tell the

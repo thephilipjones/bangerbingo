@@ -88,6 +88,9 @@ export interface StartRoundResponse {
   audioPreset: AudioPreset
 }
 
+// `code` is set for the failures a caller has to tell apart, such as 'name_taken'.
+export type StartRoundError = Error & { code?: string }
+
 export async function startRound(code: string, payload: StartRoundPayload): Promise<StartRoundResponse> {
   const res = await fetch(`/api/rooms/${code}/round`, {
     method: 'POST',
@@ -96,7 +99,7 @@ export async function startRound(code: string, payload: StartRoundPayload): Prom
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ message: 'Request failed' }))
-    throw new Error(err.message ?? 'Request failed')
+    throw Object.assign(new Error(err.message ?? 'Request failed'), { code: err.code }) satisfies StartRoundError
   }
   return res.json()
 }

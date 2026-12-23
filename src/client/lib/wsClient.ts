@@ -1,15 +1,18 @@
 // WebSocket client with heartbeat awareness, exponential-backoff reconnect,
-// and explicit state machine. See story 12-1 for acceptance criteria.
+// and explicit state machine. A dropped connection is retried for as long as it
+// takes; only the server ending it makes the client 'dead'.
 
 export type WsState = 'connecting' | 'open' | 'reconnecting' | 'dead'
 
 const BACKOFF_DELAYS_MS = [1000, 2000, 4000, 8000, 16000] as const
-const MAX_CONSECUTIVE_FAILURES = 5
 const PING_WATCHDOG_TIMEOUT_MS = 45_000
 const WATCHDOG_CHECK_INTERVAL_MS = 5_000
 // Matches server's HEARTBEAT_INTERVAL_MS — anything older than one ping
-// interval is suspicious enough to force-close on resume (see nudge()).
+// interval is suspicious enough to replace on resume (see nudge()).
 const STALE_ON_RESUME_MS = 20_000
+// The server's join rate limit. Every guest behind one router or proxy shares
+// it, so it passes and is worth waiting out.
+const RATE_LIMITED_CLOSE_CODE = 4429
 
 export function computeBackoffDelay(failureIdx: number): number {
   const clamped = Math.max(0, Math.min(failureIdx, BACKOFF_DELAYS_MS.length - 1))
@@ -20,7 +23,8 @@ export interface WsClientOptions {
   url: string
   onMessage: (data: unknown) => void
   onStateChange?: (state: WsState) => void
-  // Fired once when the client transitions to 'dead' (1000, 4xxx, or max failures).
+  // Fired when the server ends the connection for good (1000, or 4xxx other
+  // than 4429), which moves the client to 'dead'.
   onDead?: (closeCode: number) => void
   // Adopt an already-created socket (used by guest flow where JoinPage opens
   // the initial socket for validation, then hands it off to RoomPage).
@@ -105,24 +109,21 @@ export function createWsClient(opts: WsClientOptions): WsClient {
       // navigation, manual client.close()). Do NOT reconnect.
       // 4xxx are application-defined codes (unauthorized, room-not-found,
       // name-taken, …). Retrying cannot fix these — go straight to dead so
-      // the UI surfaces the refresh banner instead of burning ~31s of retries.
-      if (code === 1000 || (code >= 4000 && code < 5000)) {
+      // the UI surfaces the refresh banner. The rate limit is the exception.
+      if (code === 1000 || (code >= 4000 && code < 5000 && code !== RATE_LIMITED_CLOSE_CODE)) {
         setState('dead')
         try { onDead?.(code) } catch { /* ignore */ }
         stopWatchdog()
         return
       }
-      if (!thisAttemptReachedOpen) {
+      if (code === RATE_LIMITED_CLOSE_CODE) {
+        // Skip to the longest delay: retrying sooner only adds to the limit.
+        failures = BACKOFF_DELAYS_MS.length
+      } else if (!thisAttemptReachedOpen) {
         failures++
       } else {
         // Previously open; count this as the first failure of a new streak.
         failures = 1
-      }
-      if (failures >= MAX_CONSECUTIVE_FAILURES) {
-        setState('dead')
-        try { onDead?.(code) } catch { /* ignore */ }
-        stopWatchdog()
-        return
       }
       setState('reconnecting')
       scheduleRetry()
@@ -168,13 +169,26 @@ export function createWsClient(opts: WsClientOptions): WsClient {
       attachSocket(sock, false)
     } catch {
       failures++
-      if (failures >= MAX_CONSECUTIVE_FAILURES) {
-        setState('dead')
-      } else {
-        setState('reconnecting')
-        scheduleRetry()
-      }
+      setState('reconnecting')
+      scheduleRetry()
     }
+  }
+
+  // Detaches the current socket before closing it: on a dead link its close
+  // event can take a long time, and the listeners ignore a detached socket.
+  function reconnectNow() {
+    if (retryTimer) {
+      clearTimeoutFn(retryTimer)
+      retryTimer = undefined
+    }
+    failures = 0
+    const old = ws
+    ws = null
+    if (old && old.readyState !== 3 /* CLOSED */) {
+      try { old.close() } catch { /* ignore */ }
+    }
+    setState('reconnecting')
+    tryConnect()
   }
 
   function startWatchdog() {
@@ -182,9 +196,7 @@ export function createWsClient(opts: WsClientOptions): WsClient {
     watchdog = setIntervalFn(() => {
       if (disposed) return
       if (state !== 'open' || !ws) return
-      if (now() - lastPingAt > PING_WATCHDOG_TIMEOUT_MS) {
-        try { ws.close() } catch { /* ignore */ }
-      }
+      if (now() - lastPingAt > PING_WATCHDOG_TIMEOUT_MS) reconnectNow()
     }, WATCHDOG_CHECK_INTERVAL_MS)
   }
 
@@ -213,6 +225,25 @@ export function createWsClient(opts: WsClientOptions): WsClient {
   }
   startWatchdog()
 
+  function nudge() {
+    if (disposed) return
+    // iOS Safari resume: the socket's readyState often still reports OPEN
+    // for a second or two after a long background-suspend, so nudge() on
+    // `visibilitychange` would no-op and the page would wait for the next
+    // heartbeat to detect the dead connection. If lastPingAt is stale
+    // (server normally pings every 20s), replace the socket immediately.
+    if (state === 'open') {
+      if (ws && now() - lastPingAt > STALE_ON_RESUME_MS) reconnectNow()
+      return
+    }
+    // Stopped if the client had died.
+    startWatchdog()
+    reconnectNow()
+  }
+
+  const onlineTarget = typeof window !== 'undefined' ? window : undefined
+  onlineTarget?.addEventListener?.('online', nudge)
+
   return {
     getState: () => state,
     send(data) {
@@ -220,31 +251,7 @@ export function createWsClient(opts: WsClientOptions): WsClient {
       const payload = typeof data === 'string' ? data : JSON.stringify(data)
       try { ws.send(payload) } catch { /* ignore */ }
     },
-    nudge() {
-      // iOS Safari resume: the socket's readyState often still reports OPEN
-      // for a second or two after a long background-suspend, so nudge() on
-      // `visibilitychange` would no-op and the page would wait for the next
-      // heartbeat to detect the dead connection. If lastPingAt is stale
-      // (server normally pings every 20s), force-close the socket to enter
-      // the reconnect branch immediately.
-      if (state === 'open') {
-        if (ws && now() - lastPingAt > STALE_ON_RESUME_MS) {
-          try { ws.close() } catch { /* ignore */ }
-        }
-        return
-      }
-      if (retryTimer) {
-        clearTimeoutFn(retryTimer)
-        retryTimer = undefined
-      }
-      failures = 0
-      if (ws && ws.readyState !== 3 /* CLOSED */) {
-        try { ws.close() } catch { /* ignore */ }
-      }
-      ws = null
-      setState('reconnecting')
-      tryConnect()
-    },
+    nudge,
     onResume(cb) {
       resumeListeners.add(cb)
       return () => { resumeListeners.delete(cb) }
@@ -260,6 +267,7 @@ export function createWsClient(opts: WsClientOptions): WsClient {
         retryTimer = undefined
       }
       stopWatchdog()
+      onlineTarget?.removeEventListener?.('online', nudge)
       if (ws && ws.readyState !== 3 /* CLOSED */) {
         try { ws.close(1000, 'client_close') } catch { /* ignore */ }
       }

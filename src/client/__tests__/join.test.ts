@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { sanitizeCode, validateJoin, closeCodeToMessage, connectAsGuest } from '../lib/ws.ts'
+import { sanitizeCode, validateJoin, closeCodeToMessage, connectAsGuest, applyPlayerEvent } from '../lib/ws.ts'
 
 // ── sanitizeCode ───────────────────────────────────────────────────────────
 
@@ -133,14 +133,33 @@ describe('connectAsGuest', () => {
     vi.unstubAllGlobals()
   })
 
-  it('constructs WS URL with name and code', () => {
-    connectAsGuest('Philip', 'ABCD', { onConnect: vi.fn(), onError: vi.fn(), onMessage: vi.fn() })
-    expect(MockWebSocket).toHaveBeenCalledWith('ws://localhost:3000/ws?name=Philip&code=ABCD')
+  const handlers = () => ({ onConnect: vi.fn(), onError: vi.fn(), onMessage: vi.fn() })
+  const openedUrl = () => new URL(MockWebSocket.mock.calls[0][0] as string)
+
+  it('constructs WS URL with name, code and tab ID', () => {
+    connectAsGuest('Philip', 'ABCD', handlers())
+    const url = openedUrl()
+    expect(url.origin + url.pathname).toBe('ws://localhost:3000/ws')
+    expect(url.searchParams.get('name')).toBe('Philip')
+    expect(url.searchParams.get('code')).toBe('ABCD')
+    expect(url.searchParams.get('cid')).toMatch(/^[0-9a-f]{32}$/)
   })
 
   it('encodes name with special characters', () => {
-    connectAsGuest('Ph l p', 'ABCD', { onConnect: vi.fn(), onError: vi.fn(), onMessage: vi.fn() })
-    expect(MockWebSocket).toHaveBeenCalledWith('ws://localhost:3000/ws?name=Ph%20l%20p&code=ABCD')
+    connectAsGuest('Ph & l#p', 'ABCD', handlers())
+    expect(openedUrl().searchParams.get('name')).toBe('Ph & l#p')
+  })
+
+  it('trims the name in the URL', () => {
+    connectAsGuest(' Bob ', 'ABCD', handlers())
+    expect(openedUrl().searchParams.get('name')).toBe('Bob')
+  })
+
+  it('explains the join rate limit on close code 4429', () => {
+    const h = handlers()
+    connectAsGuest('Philip', 'ABCD', h)
+    mockInstance.onclose!({ code: 4429 })
+    expect(h.onError).toHaveBeenCalledWith('Too many people joining at once — try again in a minute')
   })
 
   it('calls onError with "Room not found" on close code 4004', () => {
@@ -242,5 +261,13 @@ describe('connectAsGuest', () => {
   it('host:reconnected without handler does not throw', () => {
     connectAsGuest('Philip', 'ABCD', { onConnect: vi.fn(), onError: vi.fn(), onMessage: vi.fn() })
     expect(() => mockInstance.onmessage!({ data: JSON.stringify({ type: 'host:reconnected' }) })).not.toThrow()
+  })
+})
+
+// ── applyPlayerEvent ───────────────────────────────────────────────────────
+
+describe('applyPlayerEvent', () => {
+  it('does not list a name twice when it joins again', () => {
+    expect(applyPlayerEvent(['Bob', 'Al'], { type: 'player:joined', name: 'Bob' })).toEqual(['Bob', 'Al'])
   })
 })

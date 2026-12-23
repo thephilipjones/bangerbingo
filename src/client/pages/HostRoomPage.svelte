@@ -23,6 +23,7 @@
   import { isMobileHost, isMobilePlayer } from '../lib/isMobileHost.ts'
   import { shouldFlushPending, type PendingPlayAction } from '../lib/pendingPlayAction.ts'
   import { playWinAudio } from '../lib/winAudio.ts'
+  import { buildWsUrl } from '../lib/wsUrl.ts'
 
   let { code, onRoundEnded, onSessionEnded }: {
     code: string
@@ -38,6 +39,8 @@
   let playbackFailed = $state<'play' | 'pause' | null>(null)
   // Each of these supersedes the command that failed, so its banner is stale.
   const PLAYBACK_MOVED_ON = new Set(['song:start', 'song:pause', 'round:start', 'round:win', 'round:end', 'session:end'])
+  // Not round:start: a reconnect resends it, and it can land after /host/resume has answered.
+  const RESUME_CHIP_OUTDATED = new Set(['song:start', 'round:win', 'round:end', 'songs:exhausted'])
   let sdkFailed = $state(false)
   let currentTrackId = $state<string | null>(null)
   let hostName = $state<string | null>(null)
@@ -168,6 +171,7 @@
     sdkReconnectTimer = setTimeout(() => {
       // Timeout: SDK never re-readied. Surface an error chip and re-enable
       // controls so the host can try again rather than hang on "Reconnecting…".
+      sdkReinitializing = false
       clearSdkReconnecting()
       showPlaybackError()
     }, SDK_RECONNECT_TIMEOUT_MS)
@@ -175,6 +179,7 @@
       reinitSdk()
     } catch (err) {
       console.error('[host] reinitSdk threw', err)
+      sdkReinitializing = false
       clearSdkReconnecting()
       showPlaybackError()
     }
@@ -186,8 +191,11 @@
     isRoundConfigOpen = true
   }
 
+  let nextRoundInFlight = false
+
   async function handleLetItRide() {
-    if (isRoundConfigOpen) return
+    if (isRoundConfigOpen || nextRoundInFlight) return
+    nextRoundInFlight = true
     nextRoundError = null
     try {
       const res = await postStartNextRound(code)
@@ -197,6 +205,11 @@
           clearTimeout(nextRoundErrorTimer)
           authDegraded = true
           return
+        }
+        if (res.status === 409) {
+          const body = await res.json().catch(() => null) as { message?: string } | null
+          // Another request got there first, so there is nothing to report.
+          if (body?.message === 'A round is already starting') return
         }
         const msg = res.status === 403
           ? 'Only the host can start the next round'
@@ -211,6 +224,8 @@
       nextRoundError = "Couldn't start next round — try again."
       clearTimeout(nextRoundErrorTimer)
       nextRoundErrorTimer = setTimeout(() => { nextRoundError = null }, 3000)
+    } finally {
+      nextRoundInFlight = false
     }
   }
 
@@ -241,6 +256,22 @@
           // that Spotify is still paused.
           resumePausedChip = false
         }
+      })
+      .catch(() => showPlaybackError())
+    if (sdkReconnecting) {
+      pendingPlayAction = { fn: action, t: Date.now() }
+      return
+    }
+    action()
+  }
+
+  // Spotify is paused but the game may not be, so this never sends /round/pause:
+  // /round/sync rejoins the song where the clip timer is.
+  function handleTapToResume() {
+    const action = () => fetch(`/api/rooms/${code}/round/${isPlaying ? 'sync' : 'play'}`, { method: 'POST' })
+      .then(res => {
+        if (!res.ok) showPlaybackError()
+        else resumePausedChip = false
       })
       .catch(() => showPlaybackError())
     if (sdkReconnecting) {
@@ -304,6 +335,8 @@
         confirmPill = null
         pickerError = "Couldn't switch device"
         deviceSwitchResult = 'error'
+        // The picker has closed by now; only the settings sheet shows the result itself.
+        if (source !== 'settings') showHostMessage("Couldn't switch device — try another one", 4000)
         clearTimeout(deviceSwitchResultTimer)
         deviceSwitchResultTimer = setTimeout(() => { deviceSwitchResult = null }, 3000)
       }
@@ -312,22 +345,59 @@
     }
   }
 
+  function showHostMessage(message: string, dismissMs: number) {
+    if (hostMessageTimer) clearTimeout(hostMessageTimer)
+    hostMessage = message
+    hostMessageTimer = setTimeout(() => { hostMessage = null; hostMessageTimer = null }, dismissMs)
+  }
+
   function handleStartNewRound() {
     showControls = false
     isRoundConfigOpen = true
   }
 
+  function markSdkFailed() {
+    sdkReinitializing = false
+    if (sdkErrorFired) return
+    sdkErrorFired = true; sdkReady = false; sdkFailed = true
+    // Controls must recover even when reinit fails — otherwise they'd stay
+    // `disabled={sdkReconnecting}` forever.
+    if (sdkReconnecting) clearSdkReconnecting()
+  }
+
+  async function fetchSdkToken(): Promise<string | null> {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const res = await fetch('/auth/token')
+        if (res.ok) return ((await res.json()) as { accessToken?: string }).accessToken ?? null
+        if (res.status === 401 || res.status === 403) {
+          authDegraded = true
+          return null
+        }
+        if (res.status !== 503) return null
+      } catch { /* network error: worth one more try */ }
+      if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, 1000))
+      // Don't ask again once the page has gone.
+      if (!player) return null
+    }
+    return null
+  }
+
   function initSdkPlayer() {
-    player = new Spotify.Player({
+    // A replaced player can still call back; only the current one may change state.
+    const instance: Spotify.Player = new Spotify.Player({
       name: 'Bangerbingo',
       getOAuthToken: async (callback) => {
-        const res = await fetch('/auth/token')
-        const data = await res.json()
-        callback(data.accessToken)
+        const token = await fetchSdkToken()
+        if (instance !== player) return
+        if (token) callback(token)
+        else markSdkFailed()
       },
       volume: 0.8,
     })
-    player.addListener('ready', async ({ device_id }) => {
+    player = instance
+    instance.addListener('ready', async ({ device_id }) => {
+      if (instance !== player) return
       sdkReinitializing = false
       const res = await fetch(`/api/rooms/${code}/sdk/device`, {
         method: 'POST',
@@ -339,6 +409,7 @@
       // reads as adopted — matching their behaviour.
       const payload = res && res.ok ? await res.json().catch(() => null) as { adopted?: boolean } | null : null
       const adopted = payload?.adopted !== false
+      if (instance !== player) return
       sdkReady = true
       if (adopted && selectedDevice === null) {
         selectedDevice = { id: device_id, name: 'Bangerbingo (this browser)', type: 'Computer' }
@@ -352,25 +423,11 @@
         }
       }
     })
-    player.addListener('not_ready', () => { sdkReady = false })
-    player.addListener('initialization_error', () => {
-      if (sdkErrorFired) return
-      sdkErrorFired = true; sdkReady = false; sdkFailed = true
-      // Controls must recover even when reinit fails — otherwise they'd stay
-      // `disabled={sdkReconnecting}` forever.
-      if (sdkReconnecting) clearSdkReconnecting()
-    })
-    player.addListener('authentication_error', () => {
-      if (sdkErrorFired) return
-      sdkErrorFired = true; sdkReady = false; sdkFailed = true
-      if (sdkReconnecting) clearSdkReconnecting()
-    })
-    player.addListener('account_error', () => {
-      if (sdkErrorFired) return
-      sdkErrorFired = true; sdkReady = false; sdkFailed = true
-      if (sdkReconnecting) clearSdkReconnecting()
-    })
-    player.connect()
+    instance.addListener('not_ready', () => { if (instance === player) sdkReady = false })
+    for (const event of ['initialization_error', 'authentication_error', 'account_error'] as const) {
+      instance.addListener(event, () => { if (instance === player) markSdkFailed() })
+    }
+    instance.connect()
   }
 
   // Must run synchronously inside a real user gesture, so it hangs off the first
@@ -555,15 +612,13 @@
         .catch(() => { /* aborted or network error; fall back to SDK default */ })
     }
 
-    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = `${wsProtocol}//${window.location.host}/ws?code=${code}`
-
     function handleWsMessage(data: Record<string, unknown>) {
       try {
         // Capture before processWsMessage sets winData — guards audio replay in Story 13-6.
-        const isWinReplay = data.type === 'round:win' && game.winData !== null
+        const isWinReplay = data.type === 'round:win' && (data.replay === true || game.winData !== null)
         game.processWsMessage(data)
         if (PLAYBACK_MOVED_ON.has(data.type as string)) playbackFailed = null
+        if (RESUME_CHIP_OUTDATED.has(data.type as string)) resumePausedChip = false
         if (data.type === 'round:win' && !isWinReplay) {
           try { playWinAudio(game.audioPreset) } catch (e) { if (!(e instanceof DOMException && e.name === 'NotAllowedError')) throw e }
         } else if (data.type === 'round:start') {
@@ -624,9 +679,6 @@
         } else if (data.type === 'round:win') {
           isPlaying = false
           awaitingFirstStart = false
-          if (!isWinReplay) {
-            // Story 13-6: play win jingle here
-          }
         } else if (data.type === 'round:end') {
           pendingAutoPlay = false
           onRoundEnded()
@@ -649,15 +701,13 @@
         } else if (data.type === 'host:playback-failed') {
           playbackFailed = data.action === 'pause' ? 'pause' : 'play'
         } else if (data.type === 'host:info' && typeof data.message === 'string') {
-          if (hostMessageTimer) clearTimeout(hostMessageTimer)
-          hostMessage = data.message
-          const dismissMs = typeof data.autoDismissMs === 'number' ? data.autoDismissMs : 6000
-          hostMessageTimer = setTimeout(() => { hostMessage = null; hostMessageTimer = null }, dismissMs)
+          showHostMessage(data.message, typeof data.autoDismissMs === 'number' ? data.autoDismissMs : 6000)
         } else if (data.type === 'host:sdk-stale') {
-          // Story 12-2 AC #9: ignore on mobile (no SDK to reinit). On desktop,
-          // gate controls while the SDK re-initializes.
+          // The device playback was routed to has gone. A phone has no SDK to
+          // reinit (Story 12-2 AC #9), so ask the host to reopen Spotify;
+          // desktop gates controls while the SDK re-initializes.
           if (mobileHost) {
-            console.warn('[host] host:sdk-stale on mobile — no-op')
+            mobileNoDevice = true
           } else {
             console.warn('[host] server reports SDK device stale; reinitializing')
             beginSdkReconnect()
@@ -669,7 +719,7 @@
     }
 
     wsClient = createWsClient({
-      url: wsUrl,
+      url: buildWsUrl(code),
       onMessage: (raw) => handleWsMessage(raw as Record<string, unknown>),
       onStateChange: (s) => { wsState = s },
     })
@@ -707,6 +757,7 @@
     wsClient?.close()
     wsClient = null
     player?.disconnect()
+    player = undefined
     if (sdkScript && document.head.contains(sdkScript)) {
       document.head.removeChild(sdkScript)
     }
@@ -840,7 +891,7 @@
 {/if}
 
 {#if resumePausedChip}
-  <button type="button" class="status-chip resume-chip" onclick={handlePlayPause} aria-label="Tap to resume">
+  <button type="button" class="status-chip resume-chip" onclick={handleTapToResume} aria-label="Tap to resume">
     Tap to resume
   </button>
 {/if}

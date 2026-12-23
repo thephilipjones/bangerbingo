@@ -83,15 +83,18 @@
 
     connecting = true
     bufferedMessages = []
-    activeWs = connectAsGuest(name, code, {
+    // The server files the card under the trimmed name, and phone keyboards
+    // often leave a trailing space.
+    const guestName = name.trim()
+    activeWs = connectAsGuest(guestName, code, {
       onConnect(role, players, hostName, winsByName, lastRoundWinner, casualModeNames) {
         connecting = false
         const handedOff = activeWs!
         const pending = bufferedMessages
         activeWs = undefined
         bufferedMessages = []
-        setStoredGuestName(name)
-        onJoined(name, role, players, hostName, winsByName, lastRoundWinner, code, handedOff, pending, casualModeNames)
+        setStoredGuestName(guestName)
+        onJoined(guestName, role, players, hostName, winsByName, lastRoundWinner, code, handedOff, pending, casualModeNames)
       },
       onError(message) {
         connecting = false

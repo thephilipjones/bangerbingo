@@ -14,6 +14,7 @@
   import { createWsClient, type WsClient, type WsState } from '../lib/wsClient.ts'
   import { playWinAudio } from '../lib/winAudio.ts'
   import { setStoredGuestName } from '../lib/guestName.ts'
+  import { buildWsUrl } from '../lib/wsUrl.ts'
 
   let { name, code, ws, initialPlayers = [], hostName = null, initialWinsByName = {}, initialLastRoundWinner = null, initialCasualModeNames = [], pendingMessages = [], onLeave, onSelfRename }: {
     name: string
@@ -32,7 +33,7 @@
   // Tracks the current name — updated on successful self-rename
   let currentName = $state(untrack(() => name))
   // Mirror hostName locally so host renames propagate into this view.
-  // Initialized from the prop; updated on `player:renamed` with isHost:true.
+  // Initialized from the prop; updated by session:connect, host:named and host renames.
   let currentHostName = $state<string | null>(untrack(() => hostName))
 
   let sessionEnded = $state(false)
@@ -95,11 +96,6 @@
     if (game.hasBingo) game.handleBingoClick()
   })
 
-  function buildWsUrl(forName: string): string {
-    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${wsProtocol}//${window.location.host}/ws?name=${encodeURIComponent(forName)}&code=${encodeURIComponent(code)}`
-  }
-
   function handleRename(newName: string) {
     // Persist before WS send so a drop between send and in-memory update uses new name
     setStoredGuestName(newName)
@@ -110,7 +106,8 @@
     // Capture before processWsMessage sets winData — guards audio replay in Story 13-6.
     const isWinReplay = data.type === 'round:win' && game.winData !== null
     game.processWsMessage(data)
-    if (data.type === 'round:win' && !isWinReplay) {
+    // `replay` marks a win resent on reconnect, after round:start has cleared winData
+    if (data.type === 'round:win' && !isWinReplay && data.replay !== true) {
       try { playWinAudio(game.audioPreset) } catch (e) { if (!(e instanceof DOMException && e.name === 'NotAllowedError')) throw e }
     } else if (data.type === 'session:connect') {
       // Fires on reconnect via wsClient — refresh server-truth state so the
@@ -123,6 +120,9 @@
       const casualNames = (data.casualModeNames as string[] | undefined) ?? []
       game.casualModePlayers = new Set(casualNames)
       casualModeOn = casualNames.includes(currentName)
+      currentHostName = (data.hostName as string | null | undefined) ?? currentHostName
+    } else if (data.type === 'host:named') {
+      currentHostName = data.hostName as string
     } else if (data.type === 'player:renamed') {
       const oldName = data.oldName as string
       const newName = data.newName as string
@@ -133,7 +133,7 @@
         currentName = newName
         onSelfRename?.(newName)
         // Reconnects must use the new name — rebuild the ws query param.
-        wsClient?.setUrl(buildWsUrl(newName))
+        wsClient?.setUrl(buildWsUrl(code, newName))
       }
     } else if (data.type === 'player:rename-rejected') {
       console.warn('[rename] rejected:', data.reason)
@@ -158,7 +158,7 @@
     }
 
     wsClient = createWsClient({
-      url: buildWsUrl(currentName),
+      url: buildWsUrl(code, currentName),
       existingSocket: ws,
       onMessage: (raw) => handleWsData(raw as Record<string, unknown>),
       onStateChange: (s) => { wsState = s },
@@ -189,11 +189,11 @@
   </div>
 {/if}
 
-{#if wsState === 'reconnecting'}
+{#if wsState === 'reconnecting' && !sessionEnded}
   <div class="reconnecting-chip" role="status" aria-live="polite">Reconnecting…</div>
 {/if}
 
-{#if wsState === 'dead'}
+{#if wsState === 'dead' && !sessionEnded}
   <div class="error-banner" role="alert">Connection lost — please refresh the page.</div>
 {/if}
 

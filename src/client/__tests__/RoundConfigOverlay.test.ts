@@ -366,4 +366,61 @@ describe('RoundConfigOverlay (DOM)', () => {
       expect(view.queryByRole('group', { name: 'Song mix' })).toBeNull()
     })
   })
+
+  it('shows the server message when a pasted playlist has too few songs', async () => {
+    const message = 'This playlist needs at least 24 playable songs'
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) =>
+      url.includes('/api/music/tracks/')
+        ? Response.json({ message }, { status: 422 })
+        : Response.json([]),
+    ))
+    const { default: RoundConfigOverlay } = await import('../components/RoundConfigOverlay.svelte')
+    const { getByRole, findByText } = render(RoundConfigOverlay, {
+      code: 'ABCD', initialHostName: 'Sarah', onClose: vi.fn(), onStarted: vi.fn(),
+    })
+
+    await fireEvent.input(getByRole('searchbox'), { target: { value: '37i9dQZF1DXcBWIGoYBM5M' } })
+
+    expect(await findByText(message)).toBeTruthy()
+  })
+
+  describe('a rejected start', () => {
+    async function startWith(status: number, body: object) {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url: string) =>
+        url.includes('/round')
+          ? Response.json(body, { status })
+          : Response.json([{ name: '80s Pop', description: '', playlistId: 'pl_80s' }]),
+      ))
+      // The real startRound, so the response's code has to survive the trip.
+      const actual = await vi.importActual<typeof import('../lib/api.ts')>('../lib/api.ts')
+      const api = await import('../lib/api.ts')
+      vi.mocked(api.startRound).mockImplementationOnce(actual.startRound)
+      const { default: RoundConfigOverlay } = await import('../components/RoundConfigOverlay.svelte')
+      const onHostNameMaybeSaved = vi.fn()
+      const view = render(RoundConfigOverlay, {
+        code: 'ABCD', initialHostName: null, onClose: vi.fn(), onStarted: vi.fn(), onHostNameMaybeSaved,
+      })
+      await fireEvent.input(view.getByLabelText('Your name'), { target: { value: 'Sarah' } })
+      await fireEvent.click(await view.findByText('80s Pop'))
+      await fireEvent.click(view.getByRole('button', { name: /Start Round/i }))
+      return { view, onHostNameMaybeSaved }
+    }
+
+    it('puts a taken name at the name field and does not treat it as saved', async () => {
+      const message = 'A guest is already using that name'
+      const { view, onHostNameMaybeSaved } = await startWith(409, { code: 'name_taken', message })
+
+      const error = await view.findByText(message)
+      expect(error.closest('section')?.contains(view.getByLabelText('Your name'))).toBe(true)
+      expect(view.getAllByText(message)).toHaveLength(1)
+      expect(onHostNameMaybeSaved).not.toHaveBeenCalled()
+    })
+
+    it('still reports the name as saved for other failures', async () => {
+      const { view, onHostNameMaybeSaved } = await startWith(409, { message: 'A round is already starting' })
+
+      await view.findByText('A round is already starting')
+      expect(onHostNameMaybeSaved).toHaveBeenCalledWith('Sarah')
+    })
+  })
 })

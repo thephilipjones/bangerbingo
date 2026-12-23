@@ -158,38 +158,97 @@ describe('createWsClient — onResume', () => {
   })
 })
 
-describe('createWsClient — dead after max failures', () => {
-  it('transitions to dead after 5 consecutive failures', () => {
-    const { client, states } = makeHarness()
-    // Initial attempt + 4 retries, then the 5th failure → dead.
-    // fail 1 (initial, never opened)
-    latest().simulateDrop(1006)
+describe('createWsClient — failed attempts', () => {
+  it('keeps retrying after more than 10 consecutive failures, never dead', () => {
+    const deadCodes: number[] = []
+    const { client, states } = makeHarness({ onDead: (c) => deadCodes.push(c) })
+    for (let i = 0; i < 12; i++) {
+      latest().simulateDrop(1006)
+      vi.advanceTimersByTime(16_000)
+    }
+    expect(FakeSocket.instances.length).toBe(13)
     expect(client.getState()).toBe('reconnecting')
-    // fail 2
-    vi.advanceTimersByTime(1000)
-    latest().simulateDrop(1006)
-    // fail 3
-    vi.advanceTimersByTime(2000)
-    latest().simulateDrop(1006)
-    // fail 4
-    vi.advanceTimersByTime(4000)
-    latest().simulateDrop(1006)
-    // fail 5 — should hit dead
-    vi.advanceTimersByTime(8000)
-    latest().simulateDrop(1006)
-    expect(client.getState()).toBe('dead')
-    expect(states.at(-1)).toBe('dead')
+    expect(states).not.toContain('dead')
+    expect(deadCodes).toEqual([])
   })
 
-  it('successful open resets the failure counter', () => {
-    const { client } = makeHarness()
-    latest().simulateDrop(1006) // fail 1
-    vi.advanceTimersByTime(1000)
-    latest().simulateDrop(1006) // fail 2
-    vi.advanceTimersByTime(2000)
-    latest().simulateOpen()     // reset
-    latest().simulateDrop(1006) // now "failure 1" of a new streak
+  it('caps the retry delay at 16s', () => {
+    makeHarness()
+    for (let i = 0; i < 8; i++) {
+      latest().simulateDrop(1006)
+      vi.advanceTimersByTime(16_000)
+    }
+    const before = FakeSocket.instances.length
+    latest().simulateDrop(1006)
+    vi.advanceTimersByTime(15_999)
+    expect(FakeSocket.instances.length).toBe(before)
+    vi.advanceTimersByTime(1)
+    expect(FakeSocket.instances.length).toBe(before + 1)
+  })
+
+  it('keeps retrying when the WebSocket constructor keeps throwing', () => {
+    let attempts = 0
+    const client = createWsClient({
+      url: 'ws://test.local/ws',
+      onMessage: () => {},
+      WebSocketCtor: function () { attempts++; throw new Error('nope') } as unknown as typeof WebSocket,
+    })
+    for (let i = 0; i < 10; i++) vi.advanceTimersByTime(16_000)
+    expect(attempts).toBeGreaterThan(10)
     expect(client.getState()).toBe('reconnecting')
+  })
+
+  it('successful open resets the backoff', () => {
+    makeHarness()
+    latest().simulateDrop(1006)
+    vi.advanceTimersByTime(1000)
+    latest().simulateDrop(1006)
+    vi.advanceTimersByTime(2000)
+    latest().simulateOpen()
+    latest().simulateDrop(1006)
+    vi.advanceTimersByTime(1000)
+    expect(FakeSocket.instances.length).toBe(4)
+  })
+})
+
+describe('createWsClient — join rate limit (4429)', () => {
+  it('retries after 16s, even though the socket had opened', () => {
+    const deadCodes: number[] = []
+    const { client } = makeHarness({ onDead: (c) => deadCodes.push(c) })
+    latest().simulateOpen()
+    latest().simulateDrop(4429)
+    expect(client.getState()).toBe('reconnecting')
+    expect(deadCodes).toEqual([])
+    vi.advanceTimersByTime(15_999)
+    expect(FakeSocket.instances.length).toBe(1)
+    vi.advanceTimersByTime(1)
+    expect(FakeSocket.instances.length).toBe(2)
+  })
+})
+
+describe('createWsClient — online event', () => {
+  let win: EventTarget
+  beforeEach(() => {
+    win = new EventTarget()
+    vi.stubGlobal('window', win)
+  })
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('reconnects at once when the network comes back', () => {
+    const { client } = makeHarness()
+    latest().simulateDrop(1006)
+    win.dispatchEvent(new Event('online'))
+    expect(FakeSocket.instances.length).toBe(2)
+    client.close()
+  })
+
+  it('stops listening after close()', () => {
+    const remove = vi.spyOn(win, 'removeEventListener')
+    const { client } = makeHarness()
+    client.close()
+    win.dispatchEvent(new Event('online'))
+    expect(FakeSocket.instances.length).toBe(1)
+    expect(remove).toHaveBeenCalledWith('online', expect.any(Function))
   })
 })
 
@@ -212,30 +271,27 @@ describe('createWsClient — nudge', () => {
     expect(FakeSocket.instances.length).toBe(before + 1)
   })
 
-  it('resets failure counter so a nudge-triggered resume does not inherit prior attempts', () => {
+  it('resets the backoff so a nudge-triggered resume does not inherit prior attempts', () => {
     const { client } = makeHarness()
-    // Burn 3 failures
     latest().simulateDrop(1006)
     vi.advanceTimersByTime(1000)
     latest().simulateDrop(1006)
     vi.advanceTimersByTime(2000)
     latest().simulateDrop(1006)
-    // Nudge — next attempt should be "fresh" (would require 5 more fails to hit dead)
     client.nudge()
-    latest().simulateDrop(1006)  // fail 1 after nudge
-    expect(client.getState()).toBe('reconnecting')
+    latest().simulateDrop(1006)
+    const before = FakeSocket.instances.length
     vi.advanceTimersByTime(1000)
-    latest().simulateDrop(1006)  // fail 2
-    expect(client.getState()).toBe('reconnecting')
-    vi.advanceTimersByTime(2000)
-    latest().simulateDrop(1006)  // fail 3
-    expect(client.getState()).toBe('reconnecting')
-    vi.advanceTimersByTime(4000)
-    latest().simulateDrop(1006)  // fail 4
-    expect(client.getState()).toBe('reconnecting')
-    vi.advanceTimersByTime(8000)
-    latest().simulateDrop(1006)  // fail 5 → dead
+    expect(FakeSocket.instances.length).toBe(before + 1)
+  })
+
+  it('does nothing after close()', () => {
+    const { client } = makeHarness()
+    latest().simulateOpen()
+    client.close()
+    client.nudge()
     expect(client.getState()).toBe('dead')
+    expect(FakeSocket.instances.length).toBe(1)
   })
 })
 
@@ -296,23 +352,6 @@ describe('createWsClient — onDead callback', () => {
     expect(deadCodes).toEqual([4003])
   })
 
-  it('fires onDead once with close code when entering dead via max failures', () => {
-    const deadCodes: number[] = []
-    const { client } = makeHarness({ onDead: (c) => deadCodes.push(c) })
-    // 5 consecutive failures → dead (same pacing as "dead after max failures" suite)
-    latest().simulateDrop(1006)
-    vi.advanceTimersByTime(1000)
-    latest().simulateDrop(1006)
-    vi.advanceTimersByTime(2000)
-    latest().simulateDrop(1006)
-    vi.advanceTimersByTime(4000)
-    latest().simulateDrop(1006)
-    vi.advanceTimersByTime(8000)
-    latest().simulateDrop(1006)
-    expect(client.getState()).toBe('dead')
-    expect(deadCodes).toEqual([1006])
-  })
-
   it('does not throw if onDead is not provided', () => {
     const { client } = makeHarness()
     expect(() => latest().simulateDrop(4003)).not.toThrow()
@@ -353,7 +392,6 @@ describe('createWsClient — ping watchdog', () => {
     expect(h.client.getState()).toBe('open')
     expect(firstSock.readyState).toBe(FakeSocket.OPEN)
     // Cross the 45s threshold — next watchdog tick (every 5s) should close.
-    // Advance just past the threshold so the retry hasn't fired yet.
     h.advance(6_000)
     expect(firstSock.readyState).toBe(FakeSocket.CLOSED)
     expect(h.client.getState()).toBe('reconnecting')
@@ -373,14 +411,16 @@ describe('createWsClient — ping watchdog', () => {
 describe('createWsClient — nudge on stale-but-open socket', () => {
   function makeClockHarness() {
     let currentTime = 1_000_000
+    const messages: unknown[] = []
     const client = createWsClient({
       url: 'ws://test.local/ws',
-      onMessage: () => {},
+      onMessage: (m) => messages.push(m),
       WebSocketCtor: FakeSocket as unknown as typeof WebSocket,
       now: () => currentTime,
     })
     return {
       client,
+      messages,
       advance(ms: number) {
         currentTime += ms
         vi.advanceTimersByTime(ms)
@@ -388,19 +428,54 @@ describe('createWsClient — nudge on stale-but-open socket', () => {
     }
   }
 
-  it('force-closes the socket when lastPingAt is stale (iOS visibility-resume path)', () => {
+  it('drops a stale open socket and connects again at once (iOS visibility-resume path)', () => {
     const h = makeClockHarness()
-    latest().simulateOpen()
-    // Simulate background suspend: socket still reports OPEN but no pings
-    // have arrived in >20s (one server heartbeat interval).
+    const first = latest()
+    first.simulateOpen()
+    // Background suspend: still reports OPEN, but no ping for over 20s.
     h.advance(25_000)
-    const beforeCount = FakeSocket.instances.length
     h.client.nudge()
-    expect(latest().readyState).toBe(FakeSocket.CLOSED)
+    expect(first.readyState).toBe(FakeSocket.CLOSED)
     expect(h.client.getState()).toBe('reconnecting')
-    // Reconnect attempt scheduled via backoff.
-    h.advance(1_000)
-    expect(FakeSocket.instances.length).toBe(beforeCount + 1)
+    expect(FakeSocket.instances.length).toBe(2)
+  })
+
+  // On a dead link the close event can take minutes to arrive.
+  it.each(['nudge', 'watchdog'])('does not wait for the close event (%s)', (trigger) => {
+    const h = makeClockHarness()
+    const resume = vi.fn()
+    h.client.onResume(resume)
+    const first = latest()
+    first.simulateOpen()
+    first.close = () => {}
+    if (trigger === 'nudge') {
+      h.advance(25_000)
+      h.client.nudge()
+    } else {
+      h.advance(50_000)
+    }
+    expect(FakeSocket.instances.length).toBe(2)
+    latest().simulateOpen()
+    expect(h.client.getState()).toBe('open')
+    expect(resume).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores late events from the dropped socket', () => {
+    const h = makeClockHarness()
+    const first = latest()
+    first.simulateOpen()
+    first.close = () => {}
+    h.advance(25_000)
+    h.client.nudge()
+    const second = latest()
+    second.simulateOpen()
+    first.simulateMessage({ type: 'song:start' })
+    first.simulateMessage({ type: 'ping', t: 1 })
+    first.simulateDrop(4010)
+    expect(h.messages).toEqual([])
+    expect(first.sent).toEqual([])
+    expect(h.client.getState()).toBe('open')
+    expect(FakeSocket.instances.length).toBe(2)
   })
 
   it('remains a no-op on a healthy open socket (last message recent)', () => {
@@ -414,5 +489,25 @@ describe('createWsClient — nudge on stale-but-open socket', () => {
     expect(latest().readyState).toBe(FakeSocket.OPEN)
     expect(h.client.getState()).toBe('open')
     expect(FakeSocket.instances.length).toBe(before)
+  })
+})
+
+describe('createWsClient — revival by nudge', () => {
+  it('restarts the watchdog after a dead client is revived', () => {
+    let currentTime = 1_000_000
+    const client = createWsClient({
+      url: 'ws://test.local/ws',
+      onMessage: () => {},
+      WebSocketCtor: FakeSocket as unknown as typeof WebSocket,
+      now: () => currentTime,
+    })
+    latest().simulateDrop(4003)
+    expect(client.getState()).toBe('dead')
+    client.nudge()
+    latest().simulateOpen()
+    currentTime += 50_000
+    vi.advanceTimersByTime(50_000)
+    expect(FakeSocket.instances.length).toBe(3)
+    expect(client.getState()).toBe('reconnecting')
   })
 })

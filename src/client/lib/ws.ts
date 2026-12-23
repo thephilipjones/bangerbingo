@@ -1,4 +1,5 @@
 import type { MeResponse } from './api.ts'
+import { buildWsUrl } from './wsUrl.ts'
 
 export type Page = 'loading' | 'login' | 'join' | 'dashboard' | 'lobby' | 'room' | 'hostroom' | 'privacy'
 
@@ -25,7 +26,9 @@ export function applyPlayerEvent(
   players: string[],
   event: { type: string; name: string }
 ): string[] {
-  if (event.type === 'player:joined') return [...players, event.name]
+  if (event.type === 'player:joined') {
+    return players.includes(event.name) ? players : [...players, event.name]
+  }
   if (event.type === 'player:left') return players.filter((p) => p !== event.name)
   return players
 }
@@ -66,15 +69,13 @@ export function closeCodeToMessage(code: number): string | null {
     case 4004: return 'Room not found'
     case 4009: return 'That name is already taken'
     case 4410: return 'No active session in this room'
+    case 4429: return 'Too many people joining at once — try again in a minute'
     default: return null
   }
 }
 
 export function connectAsGuest(name: string, code: string, handlers: GuestHandlers): WebSocket {
-  const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const wsUrl = `${wsProtocol}//${window.location.host}/ws?name=${encodeURIComponent(name)}&code=${encodeURIComponent(code)}`
-
-  const ws = new WebSocket(wsUrl)
+  const ws = new WebSocket(buildWsUrl(code, name.trim()))
   let sessionConnected = false
 
   ws.onclose = (event) => {

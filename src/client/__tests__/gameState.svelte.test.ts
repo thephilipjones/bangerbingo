@@ -351,3 +351,195 @@ describe('isSongPlaying', () => {
     cleanup()
   })
 })
+
+const bingoCard: Tile[] = Array.from({ length: 25 }, (_, i) => ({
+  trackId: `t${i}`, title: '', artist: '', albumArtUrl: '', ...(i === 12 ? { free: true as const } : {}),
+}))
+// The top row has played and is marked, so the card holds a bingo on arrival.
+const topRow = ['t0', 't1', 't2', 't3', 't4']
+const bingoStart = {
+  type: 'round:start',
+  card: bingoCard,
+  titleRevealDelay: 0,
+  roundNumber: 1,
+  songHistory: topRow.map((trackId, songIndex) => ({ trackId, title: '', artist: '', albumArtUrl: '', songIndex })),
+}
+const aWin = { type: 'round:win', winnerName: 'Bob', winningTileIds: topRow, songHistory: [], winnerCard: bingoCard }
+
+describe('handleBingoClick — retrying a lost claim', () => {
+  let cleanup: (() => void) | undefined
+  let fetchSpy: ReturnType<typeof vi.fn>
+  let game: ReturnType<typeof createGameState>
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    fetchSpy = vi.fn().mockRejectedValue(new TypeError('offline'))
+    vi.stubGlobal('fetch', fetchSpy)
+    cleanup = $effect.root(() => {
+      game = createGameState({ code: 'ABCD', getPlayerName: () => 'Alice', getMarksForCard: () => new Set(topRow) })
+      // What both room pages do
+      $effect(() => {
+        if (game.hasBingo) game.handleBingoClick()
+      })
+    })
+  })
+
+  afterEach(() => {
+    game.cleanup()
+    cleanup?.()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  async function receive(msg: Record<string, unknown>) {
+    game.processWsMessage(msg)
+    await vi.advanceTimersByTimeAsync(0)
+  }
+
+  function deferred() {
+    let resolve!: (res: { status: number }) => void
+    const promise = new Promise<{ status: number }>((r) => { resolve = r })
+    return { promise, resolve }
+  }
+
+  it('tries again after 3 s and stops once the claim is accepted', async () => {
+    fetchSpy.mockRejectedValueOnce(new TypeError('offline')).mockResolvedValue({ status: 200 })
+    await receive(bingoStart)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends one request per 3 s to a failing server, even as tiles change', async () => {
+    fetchSpy.mockResolvedValue({ status: 503 })
+    await receive(bingoStart)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    for (let n = 2; n <= 5; n++) {
+      await receive({ type: 'square:auto-marked', tileIndices: [5 + n] })
+      expect(fetchSpy).toHaveBeenCalledTimes(n - 1)
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(fetchSpy).toHaveBeenCalledTimes(n)
+    }
+  })
+
+  it.each([400, 403, 404, 409])('does not retry a %i', async (status) => {
+    fetchSpy.mockResolvedValue({ status })
+    await receive(bingoStart)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops retrying when the bingo is unmarked', async () => {
+    await receive(bingoStart)
+    game.handleTileClick(0)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    game.handleTileClick(0)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['a win', () => game.processWsMessage(aWin)],
+    ['the round being reset', () => game.resetRound()],
+    ['cleanup', () => game.cleanup()],
+  ])('drops the pending retry on %s', async (_label, end) => {
+    await receive(bingoStart)
+    end()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops the pending retry when the next round starts', async () => {
+    await receive(bingoStart)
+    await receive({ ...bingoStart, roundNumber: 2, songHistory: [] })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('claims again straight away when a reconnect resends the round', async () => {
+    await receive(bingoStart)
+    // A tile change during the wait re-runs the page effect without sending anything
+    await receive({ type: 'square:auto-marked', tileIndices: [7] })
+    await receive(bingoStart)
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('replaces a claim still unanswered when a reconnect resends the round', async () => {
+    fetchSpy.mockReturnValue(deferred().promise)
+    await receive(bingoStart)
+    await receive(bingoStart)
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+    expect(fetchSpy.mock.calls[0][1].signal.aborted).toBe(true)
+    expect(fetchSpy.mock.calls[1][1].signal.aborted).toBe(false)
+  })
+
+  it('gives up on a hanging claim after 10 s and tries again', async () => {
+    fetchSpy.mockImplementation((_url: string, init: RequestInit) => new Promise((_, reject) => {
+      init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+    }))
+    await receive(bingoStart)
+    await vi.advanceTimersByTimeAsync(12_999)
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([409, 500])('ignores a %i that arrives after the next round has started', async (status) => {
+    const old = deferred()
+    const current = deferred()
+    fetchSpy.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
+    await receive(bingoStart)
+    await receive({ ...bingoStart, roundNumber: 2 })
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+    old.resolve({ status })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(game.isClaiming).toBe(true)
+    await game.handleBingoClick()
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('casual mode icons across rounds', () => {
+  it('survive round:start', () => {
+    let game!: ReturnType<typeof createGameState>
+    const cleanup = $effect.root(() => {
+      game = createGameState({ code: 'ABCD', getPlayerName: () => 'Bob', initialCasualModeNames: ['Bob'] })
+    })
+    game.processWsMessage(bingoStart)
+    expect(game.casualModePlayers.has('Bob')).toBe(true)
+    cleanup()
+  })
+})
+
+describe('player:renamed', () => {
+  let game: ReturnType<typeof createGameState>
+  let cleanup: () => void
+
+  beforeEach(() => {
+    cleanup = $effect.root(() => {
+      game = createGameState({ code: 'ABCD', getPlayerName: () => 'Bob', initialPlayers: ['Bob', 'Al'] })
+    })
+  })
+
+  afterEach(() => cleanup())
+
+  it('carries the win over to the new name', () => {
+    game.processWsMessage(bingoStart)
+    game.processWsMessage(aWin)
+    const before = game.winData
+    game.processWsMessage({ type: 'player:renamed', oldName: 'Bob', newName: 'Rob' })
+    expect(game.winData?.winnerName).toBe('Rob')
+    expect(game.winData).not.toBe(before)
+  })
+
+  it('never lists a name twice', () => {
+    game.processWsMessage({ type: 'player:joined', name: 'Rob' })
+    game.processWsMessage({ type: 'player:renamed', oldName: 'Bob', newName: 'Rob' })
+    expect(game.players).toEqual(['Rob', 'Al'])
+  })
+})

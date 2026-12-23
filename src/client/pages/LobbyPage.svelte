@@ -4,6 +4,7 @@
   import { TRIVIA_FACTS, shuffle } from '../lib/trivia.ts'
   import { applyPlayerEvent, copyRoomCode } from '../lib/ws.ts'
   import { createWsClient, type WsClient, type WsState } from '../lib/wsClient.ts'
+  import { buildWsUrl } from '../lib/wsUrl.ts'
   import { getRooms } from '../lib/api.ts'
   import RoundConfigOverlay from '../components/RoundConfigOverlay.svelte'
   import VinylWithTonearm from '../components/VinylWithTonearm.svelte'
@@ -85,7 +86,14 @@
 
   function handleWsMessage(data: unknown) {
     if (!data || typeof data !== 'object') return
-    const msg = data as { type?: string; players?: string[]; hostName?: string | null; name?: string }
+    const msg = data as {
+      type?: string
+      players?: string[]
+      name?: string
+      oldName?: string
+      newName?: string
+      isHost?: boolean
+    }
     if (msg.type === 'session:connect') {
       players = msg.players ?? []
     } else if (msg.type === 'round:start') {
@@ -94,8 +102,20 @@
       players = applyPlayerEvent(players, { type: 'player:joined', name: msg.name })
     } else if (msg.type === 'player:left' && typeof msg.name === 'string') {
       players = applyPlayerEvent(players, { type: 'player:left', name: msg.name })
+    } else if (msg.type === 'player:renamed' && typeof msg.oldName === 'string' && typeof msg.newName === 'string') {
+      const { oldName, newName } = msg
+      if (msg.isHost) {
+        roomHostName = newName
+      } else {
+        players = players
+          .map((p) => (p === oldName ? newName : p))
+          .filter((p, i, all) => all.indexOf(p) === i)
+      }
     } else if (msg.type === 'auth:degraded') {
       authDegraded = true
+      degradedDismissed = false
+    } else if (msg.type === 'auth:restored') {
+      authDegraded = false
     }
   }
 
@@ -125,10 +145,8 @@
         // fall-through safe default: leave roomHostName === null
       })
 
-    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const url = `${wsProtocol}//${window.location.host}/ws?code=${encodeURIComponent(code)}`
     wsClient = createWsClient({
-      url,
+      url: buildWsUrl(code),
       onMessage: handleWsMessage,
       onStateChange: (s) => { wsState = s },
       onDead: (closeCode) => {
