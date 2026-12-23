@@ -207,6 +207,19 @@ describe('when the songs run out', () => {
     expect(view.queryByText('All songs played')).toBeNull()
   })
 
+  it('keeps the controls working after an ordinary win', async () => {
+    vi.spyOn(audio, 'playWinAudio').mockImplementation(() => {})
+    const { view, ws } = await mountHost()
+    await send(ws, playingRound)
+    await send(ws, win)
+    await fireEvent.click(button(view, 'Pause')!)
+    expect(count(post('/round/pause'))).toBe(1)
+
+    await send(ws, { type: 'songs:exhausted', playingOn: true })
+    expect(view.queryByText('Round over')).toBeTruthy()
+    expect(view.queryByText('All songs played')).toBeNull()
+  })
+
   it('is still shown after a reconnect', async () => {
     const { view, ws } = await mountHost()
     await send(ws, { ...playingRound, playingOn: true })

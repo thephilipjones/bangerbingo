@@ -34,7 +34,7 @@
   // Host-only state
   let currentTrack = $state<{ title: string; artist: string } | null>(null)
   let isPlaying = $state(false)
-  // Out of songs: Spotify plays the round's songs again, in an order only it knows.
+  // Round won or out of songs: Spotify plays the songs again, in an order only it knows.
   let playingOn = $state(false)
   let wsState = $state<WsState>('connecting')
   let sdkReady = $state(false)
@@ -685,8 +685,7 @@
           isPlaying = false
           awaitingFirstStart = false
         } else if (data.type === 'round:win') {
-          if (!playingOn) isPlaying = false
-          awaitingFirstStart = false
+          awaitingFirstStart = false // the song plays on, so isPlaying stands
         } else if (data.type === 'round:end') {
           pendingAutoPlay = false
           onRoundEnded()
@@ -865,13 +864,13 @@
 </div>
 
 <HostMiniPlayer
-  currentTrack={playingOn ? { title: 'All songs played', artist: 'Playing on until next game' } : currentTrack}
+  currentTrack={playingOn ? { title: game.winData !== null ? 'Round over' : 'All songs played', artist: 'Playing on until next game' } : currentTrack}
   {isPlaying}
   {sdkReady}
   {sdkFailed}
   currentTrackId={playingOn ? null : currentTrackId}
   titleRevealDelay={game.titleRevealDelay}
-  currentRevealed={playingOn || game.currentRevealed}
+  currentRevealed={playingOn || game.winData !== null || game.currentRevealed}
   onPlayPause={handlePlayPause}
   onNext={handleNext}
   onGearClick={() => { showControls = true }}

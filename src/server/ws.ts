@@ -71,8 +71,8 @@ export interface RoundState {
   clipElapsedMs?: number
   // What the current song is playing, fixed when it starts.
   currentClip?: ClipWindow
-  // The round has run out of songs, so Spotify is playing through them again on its
-  // own until the next game. Outlasts a win.
+  // Out of songs, or won and the last song has finished: Spotify is playing through
+  // the round's songs again on its own until the next game.
   playingOn?: boolean
   // Casual Mode (Story 8-5): per-player set of already-swept tile indices.
   // Not persisted — reset to empty Map() on rehydrate. `playerCasualModes` IS

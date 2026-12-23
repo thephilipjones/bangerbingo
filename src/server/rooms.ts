@@ -10,7 +10,7 @@ import { refreshWithRetry } from './refresh.ts'
 import { spotifyFetch } from './spotifyFetch.ts'
 import { generateCards, shuffle, type Tile } from './game/cards.ts'
 import { chooseNextSong, pickRoundSongs, suggestSongMix, type SongMix } from './game/songMix.ts'
-import { clipWindow, DEFAULT_START_OFFSET, type ClipWindow } from './game/clip.ts'
+import { clipWindow, playableMs, DEFAULT_START_OFFSET, type ClipWindow } from './game/clip.ts'
 
 // ── Win detection ─────────────────────────────────────────────────────────
 
@@ -45,16 +45,18 @@ function clearRoundTimers(round: RoundState): void {
   round.timers.reveal = undefined
 }
 
-// Whether play, pause and next mean anything: the songs carry on after a win.
+// Whether play, pause and next mean anything: the music carries on after a win.
 function hasMusic(round: RoundState | undefined): round is RoundState {
-  return round?.active === true || round?.playingOn === true
+  return round?.active === true || round?.ended === true
 }
 
 // Stops the game's clock. Telling Spotify is the caller's business.
 function pauseRound(roomCode: string, round: RoundState): void {
   clearRoundTimers(round)
   if (!round.paused && round.clipStartedAt !== undefined) {
-    round.clipElapsedMs = Math.min(Date.now() - round.clipStartedAt, currentClip(round).durationMs)
+    const elapsedMs = Date.now() - round.clipStartedAt
+    // Once the round is won the song plays past its clip.
+    round.clipElapsedMs = round.ended ? elapsedMs : Math.min(elapsedMs, currentClip(round).durationMs)
   }
   round.paused = true
   broadcast(roomCode, { type: 'song:pause', songIndex: round.currentSongIndex })
@@ -532,7 +534,7 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
     broadcast(roomCode, { type: 'song:tempo', trackId: track.id, bpm })
   })
 
-  persistRoomState(roomCode)
+  if (round.active) persistRoomState(roomCode)
 
   // Casual Mode (Story 8-5) — sweep all casual-enabled players on real track changes.
   // Not on resume-from-pause. First song (prev -1 → 0) is a track change, but the
@@ -585,14 +587,79 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   }
 
   round.clipStartedAt = Date.now() - elapsedMs
+  if (round.ended) {
+    playOnAfterSong(roomCode, roomState, round)
+    return
+  }
   round.timers.autoAdvance = setTimeout(() => {
     if (roomState.currentRound !== round) return
     advanceToNext(roomCode, roomState)
   }, clip.durationMs - elapsedMs)
 }
 
-// Out of songs: rather than fall silent, play the round's songs again in full until
-// someone starts the next game. Called again, it moves on to another song.
+// The round is won: let the current song play out, then keep the music going.
+function playOnAfterSong(roomCode: string, roomState: RoomState, round: RoundState): void {
+  if (round.clipStartedAt === undefined) return
+  const endMs = playableMs(round.playlist[round.currentSongIndex]) - currentClip(round).startMs
+  clearTimeout(round.timers.autoAdvance)
+  round.timers.autoAdvance = setTimeout(() => {
+    finishWonSong(roomCode, roomState, round).catch((err) => console.error('[spotify:play-on]', err))
+  }, Math.max(0, endMs - (Date.now() - round.clipStartedAt)))
+}
+
+const SONG_NEARLY_OVER_MS = 5_000
+
+// Nobody is waiting on the next song any more, so the host may well have paused or put
+// on something else in the Spotify app. Look first, and only take over from our own song.
+async function finishWonSong(roomCode: string, roomState: RoomState, round: RoundState): Promise<void> {
+  const track = round.playlist[round.currentSongIndex]
+  const player = await readPlayer(roomState)
+  if (roomSockets.get(roomCode) !== roomState || roomState.currentRound !== round || round.paused || round.playingOn) return
+
+  if (player?.item) {
+    // Spotify may swap in another release of the same song, under another id.
+    const isOurs = player.item.id === track.id || player.item.name === track.title
+    const progressMs = player.progress_ms ?? 0
+    const isMidSong = playableMs(track) - progressMs > SONG_NEARLY_OVER_MS
+    if (isOurs && isMidSong && player.is_playing) {
+      round.clipStartedAt = Date.now() - (progressMs - currentClip(round).startMs)
+      playOnAfterSong(roomCode, roomState, round)
+      return
+    }
+    // A song that has finished reads as stopped at 0:00, so this is the host's doing.
+    // Showing it as paused leaves Play and Next to bring our music back.
+    if (player.is_playing ? !isOurs : isMidSong && progressMs > 0) {
+      console.log(`[spotify:play-on] code=${roomCode} left alone, the host changed or paused the music`)
+      pauseRound(roomCode, round)
+      return
+    }
+  }
+  playOn(roomCode, roomState, round)
+}
+
+interface SpotifyPlayer {
+  item?: { id?: string; name?: string } | null
+  progress_ms?: number | null
+  is_playing?: boolean
+}
+
+// null when nothing is loaded or Spotify can't say.
+async function readPlayer(roomState: RoomState): Promise<SpotifyPlayer | null> {
+  const host = getHostById(roomState.hostUserId)
+  const freshHost = host && await withFreshToken(host)
+  if (!freshHost) return null
+  try {
+    const res = await spotifyFetch('https://api.spotify.com/v1/me/player', {
+      headers: { Authorization: `Bearer ${freshHost.access_token}` },
+    }, 3_000)
+    return res.ok && res.status !== 204 ? await res.json() as SpotifyPlayer : null
+  } catch {
+    return null
+  }
+}
+
+// Rather than fall silent, play the round's songs again in full until someone
+// starts the next game. Called again, it moves on to another song.
 function playOn(roomCode: string, roomState: RoomState, round: RoundState, { resume = false } = {}): void {
   yieldOtherRooms(roomState)
   clearRoundTimers(round)
@@ -631,7 +698,7 @@ function advanceToNext(roomCode: string, roomState: RoomState): boolean {
   if (!hasMusic(round)) return false
   clearRoundTimers(round)
   const nextIndex = round.currentSongIndex + 1
-  if (nextIndex >= round.playlist.length) {
+  if (round.ended || nextIndex >= round.playlist.length) {
     // Final song transitions from "playing" to "done" at this point — sweep it
     // into casual-mode players' cards so they don't miss their last tile.
     runCasualModeSweep(roomCode, roomState, { includeCurrent: true })
@@ -1535,6 +1602,8 @@ roomsRouter.post('/rooms/:code/round/claim', async (ctx) => {
 
     persistRoomState(code)
     deleteActiveRoom(code)
+
+    if (!round.paused && !round.playingOn) playOnAfterSong(code, roomState, round)
 
     return ctx.json({})
   } finally {

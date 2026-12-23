@@ -11,14 +11,19 @@ export interface ClipWindow {
   durationMs: number
 }
 
+// Where to stop a track that is playing out in full.
+export function playableMs(track: Track): number {
+  const trackMs = typeof track.durationMs === 'number' ? track.durationMs : DEFAULT_TRACK_DURATION_MS
+  return Math.max(1_000, trackMs - TRACK_TAIL_MS)
+}
+
 // The stretch of a track to play. Full mode ignores the start offset. A clip that
 // would run past the end of the track starts earlier instead, and is only cut
 // short when the whole track is shorter than the clip.
 export function clipWindow(config: Pick<RoundConfig, 'clipDuration' | 'startOffset'>, track: Track): ClipWindow {
-  const trackMs = typeof track.durationMs === 'number' ? track.durationMs : DEFAULT_TRACK_DURATION_MS
-  const playableMs = Math.max(1_000, trackMs - TRACK_TAIL_MS)
-  if (config.clipDuration === 'full') return { startMs: 0, durationMs: playableMs }
+  const wholeMs = playableMs(track)
+  if (config.clipDuration === 'full') return { startMs: 0, durationMs: wholeMs }
 
-  const durationMs = Math.min(config.clipDuration * 1000, playableMs)
-  return { startMs: Math.min(config.startOffset * 1000, playableMs - durationMs), durationMs }
+  const durationMs = Math.min(config.clipDuration * 1000, wholeMs)
+  return { startMs: Math.min(config.startOffset * 1000, wholeMs - durationMs), durationMs }
 }

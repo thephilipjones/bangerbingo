@@ -633,6 +633,136 @@ describe('running out of songs', () => {
   })
 })
 
+describe('a win before the songs run out', () => {
+  let plays: { uris?: string[] }[]
+  let player: object | null
+
+  beforeEach(() => {
+    plays = []
+    player = null
+    vi.mocked(globalThis.fetch).mockImplementation(async (url, init) => {
+      if (init?.method !== 'PUT') return player ? Response.json({ device: { id: 'dev', name: 'd', type: 'Computer' }, ...player }) : new Response(null, { status: 204 })
+      if (String(url).includes('/play?')) plays.push(JSON.parse(init.body as string))
+      return new Response(null, { status: 204 })
+    })
+  })
+
+  // Bob wins 10 s into the first song: 40 s in, as clips start at 0:30, so 140 s before it ends.
+  async function wonMidSong({ paused = false } = {}) {
+    const state = room('AAAA')
+    state.guests.set('Bob', socket())
+    await post('AAAA/round', config)
+    const round = state.currentRound!
+    await post('AAAA/round/play')
+    await vi.advanceTimersByTimeAsync(10_000)
+    if (paused) await post('AAAA/round/pause')
+    const card = round.cards.get('Bob')!
+    round.songHistory = card.map((t, i) => ({ ...t, songIndex: i }))
+    expect((await post('AAAA/round/claim', { playerName: 'Bob', claimedTileIds: card.slice(0, 5).map((t) => t.trackId) })).status).toBe(200)
+    plays.length = 0
+    const song = round.playlist[0]
+    return { state, round, song, item: { id: song.id, name: song.title } }
+  }
+  const wait = (seconds: number) => vi.advanceTimersByTimeAsync(seconds * 1_000)
+
+  it('lets the song finish, then plays the round\'s songs in full', async () => {
+    const { state, round, song } = await wonMidSong()
+    await wait(135)
+    expect(plays).toEqual([])
+    await wait(5)
+    expect(plays).toHaveLength(1)
+    expect(plays[0].uris).toHaveLength(round.playlist.length)
+    expect(plays[0].uris!.at(-1)).toBe(`spotify:track:${song.id}`)
+    expect(sent(state.host, 'songs:exhausted')).toHaveLength(1)
+    await wait(3600)
+    expect(plays).toHaveLength(1)
+  })
+
+  it('carries on when Spotify reports the song finished', async () => {
+    const { item } = await wonMidSong()
+    player = { item, is_playing: false, progress_ms: 0 }
+    await wait(140)
+    expect(plays).toHaveLength(1)
+  })
+
+  it('waits for a song that is running late', async () => {
+    const { item } = await wonMidSong()
+    player = { item, is_playing: true, progress_ms: 150_000 }
+    await wait(140)
+    expect(plays).toEqual([])
+    player = { item, is_playing: true, progress_ms: 178_500 }
+    await wait(30)
+    expect(plays).toHaveLength(1)
+  })
+
+  it.each([
+    ['put on other music', { item: { id: 'theirs', name: 'Theirs' }, is_playing: true, progress_ms: 9_000 }],
+    ['paused in the Spotify app', { item: { id: 't0', name: 'x' }, is_playing: false, progress_ms: 60_000 }],
+  ])('stays out of the way if the host %s', async (_, spotify) => {
+    const { state, round } = await wonMidSong()
+    player = spotify
+    await wait(600)
+    expect(plays).toEqual([])
+    expect(round.paused).toBe(true)
+    expect(sent(state.host, 'song:pause')).toHaveLength(1)
+
+    await post('AAAA/round/next')
+    await wait(0)
+    expect(plays.at(-1)!.uris).toHaveLength(round.playlist.length)
+  })
+
+  it('pauses and resumes the song, then still carries on', async () => {
+    const { round } = await wonMidSong()
+    await wait(60)
+    expect((await post('AAAA/round/pause')).status).toBe(200)
+    await wait(600)
+    expect(plays).toEqual([])
+
+    expect((await post('AAAA/round/play')).status).toBe(200)
+    await wait(0)
+    expect(plays).toEqual([{}])
+    expect(round.active).toBe(false)
+    await wait(75)
+    expect(plays).toHaveLength(1)
+    await wait(5)
+    expect(plays[1].uris).toHaveLength(round.playlist.length)
+  })
+
+  it('goes straight to the list with Next', async () => {
+    const { round } = await wonMidSong()
+    expect(await (await post('AAAA/round/next')).json()).toMatchObject({ exhausted: true })
+    await wait(600)
+    expect(plays).toHaveLength(1)
+    expect(plays[0].uris).toHaveLength(round.playlist.length)
+  })
+
+  it('stays silent if the host had paused before the win', async () => {
+    await wonMidSong({ paused: true })
+    await wait(600)
+    expect(plays).toEqual([])
+  })
+
+  it('never interrupts the next game', async () => {
+    const { state } = await wonMidSong()
+    await wait(60)
+    expect((await post('AAAA/round/next-round')).status).toBe(200)
+    await post('AAAA/round/play')
+    await wait(15)
+    await post('AAAA/round/pause')
+    plays.length = 0
+    await wait(600)
+    expect(plays).toEqual([])
+    expect(state.currentRound!.playingOn).toBeUndefined()
+  })
+
+  it('stops when the session is deleted', async () => {
+    await wonMidSong()
+    await app.request('/api/rooms/AAAA', { method: 'DELETE', headers })
+    await wait(600)
+    expect(plays).toEqual([])
+  })
+})
+
 describe('changing settings on the win screen', () => {
   const patch = (body: unknown) => app.request('/api/rooms/AAAA/round-config', { method: 'PATCH', headers, body: JSON.stringify(body) })
 
