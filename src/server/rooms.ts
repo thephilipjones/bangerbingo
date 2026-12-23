@@ -8,7 +8,7 @@ import { getPlaylistTracks, SpotifyApiError, type Track } from './music/spotify.
 import { lookupTempo } from './music/tempo.ts'
 import { refreshWithRetry } from './refresh.ts'
 import { spotifyFetch } from './spotifyFetch.ts'
-import { generateCards, type Tile } from './game/cards.ts'
+import { generateCards, shuffle, type Tile } from './game/cards.ts'
 import { chooseNextSong, pickRoundSongs, suggestSongMix, type SongMix } from './game/songMix.ts'
 import { clipWindow, DEFAULT_START_OFFSET, type ClipWindow } from './game/clip.ts'
 
@@ -45,6 +45,11 @@ function clearRoundTimers(round: RoundState): void {
   round.timers.reveal = undefined
 }
 
+// Whether play, pause and next mean anything: the songs carry on after a win.
+function hasMusic(round: RoundState | undefined): round is RoundState {
+  return round?.active === true || round?.playingOn === true
+}
+
 // Stops the game's clock. Telling Spotify is the caller's business.
 function pauseRound(roomCode: string, round: RoundState): void {
   clearRoundTimers(round)
@@ -61,7 +66,7 @@ function yieldOtherRooms(roomState: RoomState): void {
     if (other === roomState || other.hostUserId !== roomState.hostUserId) continue
     other.playbackCommand?.abort()
     const round = other.currentRound
-    if (round?.active && !round.paused && round.currentSongIndex >= 0) pauseRound(code, round)
+    if (hasMusic(round) && !round.paused && round.currentSongIndex >= 0) pauseRound(code, round)
   }
 }
 
@@ -132,7 +137,7 @@ async function callSpotifyOnDevice(
   const stillWanted = (): boolean =>
     !signal.aborted
     && roomSockets.get(roomCode) === roomState
-    && (label === 'pause' || (roomState.currentRound === round && round?.active === true))
+    && (label === 'pause' || (roomState.currentRound === round && hasMusic(round)))
 
   const giveUp = (): void => {
     if (!bestEffort && stillWanted()) sendPlaybackFailed(roomState, label)
@@ -274,6 +279,26 @@ const playTrackRequest = (trackId: string, positionMs: number): PlaybackRequestB
     body: JSON.stringify({ uris: [`spotify:track:${trackId}`], position_ms: positionMs + delayedMs }),
   },
 })
+
+// Spotify plays the whole list by itself, so nobody has to be at the controls.
+const playListRequest = (round: RoundState): PlaybackRequestBuilder => {
+  const uris = playOnIds(round).map((id) => `spotify:track:${id}`)
+  return (deviceId, token) => ({
+    url: `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`,
+    init: {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uris, position_ms: 0 }),
+    },
+  })
+}
+
+// The round's songs in a new order, with the one just heard at the end.
+function playOnIds(round: RoundState): string[] {
+  const last = round.playlist[round.currentSongIndex]?.id
+  const others = round.playlist.map((t) => t.id).filter((id) => id !== last)
+  return [...shuffle(others), ...(last ? [last] : [])]
+}
 
 // Spotify — not Bangerbingo — is the authority on where the host is listening.
 // When the host moves playback in the Spotify app (or wakes a speaker that was
@@ -566,6 +591,31 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   }, clip.durationMs - elapsedMs)
 }
 
+// Out of songs: rather than fall silent, play the round's songs again in full until
+// someone starts the next game. Called again, it moves on to another song.
+function playOn(roomCode: string, roomState: RoomState, round: RoundState, { resume = false } = {}): void {
+  yieldOtherRooms(roomState)
+  clearRoundTimers(round)
+  round.playingOn = true
+  round.paused = false
+  round.clipStartedAt = undefined
+  round.clipElapsedMs = undefined
+  broadcast(roomCode, { type: 'songs:exhausted', playingOn: true })
+  if (round.active) persistRoomState(roomCode)
+
+  const signal = beginPlaybackCommand(roomState)
+  const listRequest = playListRequest(round)
+  void (async () => {
+    if (!resume) await adoptDeviceDrift(roomCode, roomState)
+    if (roomState.currentRound !== round) return
+    await callSpotifyOnDevice(roomCode, roomState, 'play', {
+      signal,
+      buildRequest: resume ? resumeRequest : listRequest,
+      retryBuildRequest: listRequest,
+    })
+  })().catch((err) => console.error('[spotify:play]', err))
+}
+
 // Cards of the host and connected guests, so people who left don't steer the songs.
 function presentCards(roomState: RoomState, round: RoundState): Tile[][] {
   const names = [...roomState.guests].filter(([, ws]) => ws.readyState === WebSocket.OPEN).map(([name]) => name)
@@ -578,14 +628,14 @@ function presentCards(roomState: RoomState, round: RoundState): Tile[][] {
 // P2: returns true when playlist is exhausted so callers can reflect that in HTTP response
 function advanceToNext(roomCode: string, roomState: RoomState): boolean {
   const round = roomState.currentRound
-  if (!round?.active) return false
+  if (!hasMusic(round)) return false
   clearRoundTimers(round)
   const nextIndex = round.currentSongIndex + 1
   if (nextIndex >= round.playlist.length) {
     // Final song transitions from "playing" to "done" at this point — sweep it
     // into casual-mode players' cards so they don't miss their last tile.
     runCasualModeSweep(roomCode, roomState, { includeCurrent: true })
-    broadcast(roomCode, { type: 'songs:exhausted' })
+    playOn(roomCode, roomState, round)
     return true
   }
   const { playlist } = round
@@ -663,6 +713,12 @@ roomsRouter.delete('/rooms/:code', requireAuth, (ctx) => {
   const room = getRoomByCode(code)
   if (!room) return ctx.json({ message: 'Room not found' }, 404)
   if (room.host_user_id !== host.user_id) return ctx.json({ message: 'Forbidden' }, 403)
+
+  // Left alone, the list would go on for hours after the session is gone.
+  const roomState = roomSockets.get(code)
+  if (roomState?.currentRound?.playingOn && !roomState.currentRound.paused) {
+    void callSpotifyOnDevice(code, roomState, 'pause', { signal: beginPlaybackCommand(roomState), buildRequest: pauseRequest, bestEffort: true })
+  }
 
   // Broadcast + close sockets + clear roomSockets BEFORE the DB delete so
   // in-flight reads of the room during teardown still see a valid row.
@@ -899,9 +955,11 @@ roomsRouter.post('/rooms/:code/round/play', requireAuth, (ctx) => {
 
   const roomState = roomSockets.get(code)
   const round = roomState?.currentRound
-  if (!round?.active) return ctx.json({ message: 'No active round' }, 404)
+  if (!hasMusic(round)) return ctx.json({ message: 'No active round' }, 404)
 
-  if (round.currentSongIndex === -1) {
+  if (round.playingOn && round.paused) {
+    playOn(code, roomState!, round, { resume: true })
+  } else if (round.currentSongIndex === -1) {
     startSong(code, roomState!, 0)
   } else if (round.paused) {
     startSong(code, roomState!, round.currentSongIndex)
@@ -922,7 +980,7 @@ roomsRouter.post('/rooms/:code/round/next', requireAuth, (ctx) => {
 
   const roomState = roomSockets.get(code)
   const round = roomState?.currentRound
-  if (!round?.active) return ctx.json({ message: 'No active round' }, 404)
+  if (!hasMusic(round)) return ctx.json({ message: 'No active round' }, 404)
 
   const exhausted = advanceToNext(code, roomState!)
 
@@ -939,7 +997,7 @@ roomsRouter.post('/rooms/:code/round/pause', requireAuth, (ctx) => {
 
   const roomState = roomSockets.get(code)
   const round = roomState?.currentRound
-  if (!round?.active) return ctx.json({ message: 'No active round' }, 404)
+  if (!hasMusic(round)) return ctx.json({ message: 'No active round' }, 404)
 
   // P6: cannot pause before the first song has started
   if (round.currentSongIndex === -1) return ctx.json({ message: 'Round not started' }, 400)
@@ -964,12 +1022,14 @@ roomsRouter.post('/rooms/:code/round/sync', requireAuth, (ctx) => {
 
   const roomState = roomSockets.get(code)
   const round = roomState?.currentRound
-  if (!round?.active) return ctx.json({ message: 'No active round' }, 404)
+  if (!hasMusic(round)) return ctx.json({ message: 'No active round' }, 404)
   if (round.currentSongIndex === -1) return ctx.json({ message: 'Round not started' }, 400)
 
   const signal = beginPlaybackCommand(roomState!)
   if (round.paused) {
     void callSpotifyOnDevice(code, roomState!, 'pause', { signal, buildRequest: pauseRequest })
+  } else if (round.playingOn) {
+    void callSpotifyOnDevice(code, roomState!, 'play', { signal, buildRequest: playListRequest(round) })
   } else {
     // Name the track: Spotify may still be on the previous song.
     const elapsedMs = round.clipStartedAt === undefined ? 0 : Date.now() - round.clipStartedAt
@@ -1024,7 +1084,7 @@ const handleSetPlayerDevice = (source: 'host' | 'sdk') => async (ctx: Context<Au
   const newId: string = body.deviceId
   const newType: string | undefined = source === 'sdk' ? 'Computer' : typeof body.deviceType === 'string' ? body.deviceType : undefined
   const round = roomState.currentRound
-  const isActivePlaying = !!round && round.active && !round.paused
+  const isActivePlaying = hasMusic(round) && !round.paused
 
   if (source === 'sdk') {
     // Register the browser player regardless — Spotify needs it known, and a
@@ -1063,7 +1123,7 @@ const handleSetPlayerDevice = (source: 'host' | 'sdk') => async (ctx: Context<Au
       const prevClip = round!.currentClip
       roomState.activeDeviceId = newId
       roomState.activeDeviceType = newType
-      const ok = await reissueExpectedTrack(code, roomState, expectedTrack.id, freshStartMs(roomState, round!), freshHost.access_token)
+      const ok = await reissueExpectedTrack(code, roomState, round!.playingOn ? playOnIds(round!) : [expectedTrack.id], round!.playingOn ? 0 : freshStartMs(roomState, round!), freshHost.access_token)
       if (!ok) {
         console.error('[spotify:transfer] reissue failed', { code, source, deviceId: newId })
         // An explicit pick that can't be transferred to is a real dead end — tell
@@ -1255,8 +1315,9 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
   }
 
   // Playing a different track than expected → drift-correct via re-issue play.
-  // Never in a paused game, where that would start music.
-  if (spotifyTrackUri !== expectedUri && !round.paused) {
+  // Never in a paused game, where that would start music, or once Spotify is
+  // playing on by itself, where any song is right.
+  if (spotifyTrackUri !== expectedUri && !round.paused && !round.playingOn) {
     // Re-check the round hasn't ended/advanced while awaiting Spotify — without
     // this guard we could PUT play for a stale track over a game-over screen.
     const roundStillMatches = roomState.currentRound === round && round.active
@@ -1265,7 +1326,7 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
       return ctx.json({ state: 'ok', device: spotifyDevice, track: spotifyTrackUri, position: spotifyPositionMs, isPlaying: spotifyIsPlaying })
     }
     const reissueStartOffsetMs = freshStartMs(roomState, round)
-    const reissueOk = await reissueExpectedTrack(code, roomState, expectedTrack.id, reissueStartOffsetMs, freshHost.access_token)
+    const reissueOk = await reissueExpectedTrack(code, roomState, [expectedTrack.id], reissueStartOffsetMs, freshHost.access_token)
     if (!reissueOk) {
       console.log(`[host:resume] code=${code} state=drift-unresolvable device=${device.id}`)
       return ctx.json({ state: 'drift-unresolvable' })
@@ -1329,7 +1390,7 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
 async function reissueExpectedTrack(
   code: string,
   roomState: RoomState,
-  trackId: string,
+  trackIds: string[],
   positionMs: number,
   accessToken: string,
 ): Promise<boolean> {
@@ -1339,7 +1400,7 @@ async function reissueExpectedTrack(
     const res = await spotifyFetch(`https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`, {
       method: 'PUT',
       headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uris: [`spotify:track:${trackId}`], position_ms: positionMs }),
+      body: JSON.stringify({ uris: trackIds.map((id) => `spotify:track:${id}`), position_ms: positionMs }),
     })
     if (res.status === 404) {
       // Device vanished between /me/player and our play re-issue.
@@ -1481,9 +1542,13 @@ roomsRouter.post('/rooms/:code/round/claim', async (ctx) => {
   }
 })
 
+const canConfigure = (round: RoundState | undefined): round is RoundState =>
+  round?.active === true || round?.ended === true
+
 // PATCH /round-config — host edits the live round's config mid-round (Story 9-2).
 // Mutates both currentRound.config (so startSong picks up new values on the next draw)
 // and pendingRound (so Let It Ride inherits the newest values). Ephemeral: not persisted.
+// On a won round only the next one is left to change.
 roomsRouter.patch('/rooms/:code/round-config', requireAuth, async (ctx) => {
   const host = ctx.var.host
   const code = ctx.req.param('code')
@@ -1495,7 +1560,7 @@ roomsRouter.patch('/rooms/:code/round-config', requireAuth, async (ctx) => {
   const roomState = roomSockets.get(code)
   if (!roomState) return ctx.json({ message: 'Room session not active' }, 503)
 
-  if (roomState.currentRound?.active !== true) {
+  if (!canConfigure(roomState.currentRound)) {
     return ctx.json({ message: 'No active round' }, 409)
   }
 
@@ -1504,7 +1569,7 @@ roomsRouter.patch('/rooms/:code/round-config', requireAuth, async (ctx) => {
 
   // Re-check round state after the await — a concurrent end-round could have
   // nulled currentRound while we were parsing the JSON body.
-  if (roomState.currentRound?.active !== true) {
+  if (!canConfigure(roomState.currentRound)) {
     return ctx.json({ message: 'No active round' }, 409)
   }
 
@@ -1596,7 +1661,8 @@ roomsRouter.patch('/rooms/:code/round-config', requireAuth, async (ctx) => {
     ...(hasPreset ? { audioPreset: merged.audioPreset } : {}),
     ...(hasCasual ? { allowCasualMode: merged.allowCasualMode } : {}),
   }
-  broadcast(code, { type: 'round-config:changed', config: changedConfig })
+  // The next round:start brings these. Sent now, they would restyle the win screen.
+  if (roomState.currentRound.active) broadcast(code, { type: 'round-config:changed', config: changedConfig })
   return ctx.json(merged)
 })
 

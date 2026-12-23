@@ -13,6 +13,7 @@
     onStartNewRound,
     onHostManagement,
     roundActive,
+    roundOver = false,
     playerCount,
     clipDuration,
     startOffset,
@@ -34,6 +35,7 @@
     onStartNewRound: () => void
     onHostManagement: () => void
     roundActive: boolean
+    roundOver?: boolean
     playerCount: number
     clipDuration: ClipDuration
     startOffset: StartOffset
@@ -71,6 +73,7 @@
         <AdvancedSettings
           mode="live"
           {code}
+          {roundOver}
           {playerCount}
           {clipDuration}
           {startOffset}

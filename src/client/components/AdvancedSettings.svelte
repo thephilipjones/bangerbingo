@@ -15,6 +15,7 @@
   let {
     mode,
     code,
+    roundOver = false,
     playerCount = 1,
     clipDuration,
     startOffset,
@@ -33,6 +34,7 @@
   }: {
     mode: Mode
     code?: string
+    roundOver?: boolean
     playerCount?: number
     clipDuration: ClipDuration
     startOffset: StartOffset
@@ -94,12 +96,9 @@
     allowCasualMode: 'Allow players to opt into autopilot where squares are marked for them at the end of a song.',
   }
 
-  const SAVED_COPY: Record<RowKey, string> = {
-    clipDuration: 'Saved — applies to next song',
-    startOffset: 'Saved — applies to next song',
-    titleRevealDelay: 'Saved — applies to next song',
-    audioPreset: 'Saved — applies to next song',
-    allowCasualMode: 'Saved',
+  function savedCopy(row: RowKey): string {
+    if (roundOver) return 'Saved — applies to next round'
+    return row === 'allowCasualMode' ? 'Saved' : 'Saved — applies to next song'
   }
 
   // Per-row save + error pill state (live mode only).
@@ -270,7 +269,7 @@
       <InfoTooltip label="Song Length" text={TOOLTIPS.clipDuration} />
       {#if mode === 'live'}
         {#if savedFlags.clipDuration}
-          <p class="saved-pill" role="status">{SAVED_COPY.clipDuration}</p>
+          <p class="saved-pill" role="status">{savedCopy('clipDuration')}</p>
         {:else if errorMsgs.clipDuration}
           <p class="error-pill" role="alert">{errorMsgs.clipDuration}</p>
         {/if}
@@ -297,7 +296,7 @@
         <p class="saved-pill">Not available on mobile</p>
       {:else if mode === 'live'}
         {#if savedFlags.startOffset}
-          <p class="saved-pill" role="status">{SAVED_COPY.startOffset}</p>
+          <p class="saved-pill" role="status">{savedCopy('startOffset')}</p>
         {:else if errorMsgs.startOffset}
           <p class="error-pill" role="alert">{errorMsgs.startOffset}</p>
         {/if}
@@ -323,7 +322,7 @@
       <InfoTooltip label="Title Reveal" text={TOOLTIPS.titleRevealDelay} />
       {#if mode === 'live'}
         {#if savedFlags.titleRevealDelay}
-          <p class="saved-pill" role="status">{SAVED_COPY.titleRevealDelay}</p>
+          <p class="saved-pill" role="status">{savedCopy('titleRevealDelay')}</p>
         {:else if errorMsgs.titleRevealDelay}
           <p class="error-pill" role="alert">{errorMsgs.titleRevealDelay}</p>
         {/if}
@@ -348,7 +347,7 @@
       <InfoTooltip label="Win Reaction" text={TOOLTIPS.audioPreset} />
       {#if mode === 'live'}
         {#if savedFlags.audioPreset}
-          <p class="saved-pill" role="status">{SAVED_COPY.audioPreset}</p>
+          <p class="saved-pill" role="status">{savedCopy('audioPreset')}</p>
         {:else if errorMsgs.audioPreset}
           <p class="error-pill" role="alert">{errorMsgs.audioPreset}</p>
         {/if}
@@ -391,7 +390,7 @@
       <InfoTooltip label="Casual Mode" text={TOOLTIPS.allowCasualMode} />
       {#if mode === 'live'}
         {#if savedFlags.allowCasualMode}
-          <p class="saved-pill" role="status">{SAVED_COPY.allowCasualMode}</p>
+          <p class="saved-pill" role="status">{savedCopy('allowCasualMode')}</p>
         {:else if errorMsgs.allowCasualMode}
           <p class="error-pill" role="alert">{errorMsgs.allowCasualMode}</p>
         {/if}

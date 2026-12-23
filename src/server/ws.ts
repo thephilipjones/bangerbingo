@@ -71,6 +71,9 @@ export interface RoundState {
   clipElapsedMs?: number
   // What the current song is playing, fixed when it starts.
   currentClip?: ClipWindow
+  // The round has run out of songs, so Spotify is playing through them again on its
+  // own until the next game. Outlasts a win.
+  playingOn?: boolean
   // Casual Mode (Story 8-5): per-player set of already-swept tile indices.
   // Not persisted — reset to empty Map() on rehydrate. `playerCasualModes` IS
   // persisted across restart (Story 13-2), so the catch-up sweep picks up
@@ -158,6 +161,7 @@ export function persistRoomState(code: string): void {
       songHistory: round.songHistory,
       paused: round.paused,
       currentClip: round.currentClip,
+      playingOn: round.playingOn,
       ended: round.ended,
       winData: round.winData,
     } : undefined,
@@ -461,6 +465,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
         songHistory: activeRound.songHistory,
         currentSongIndex: activeRound.currentSongIndex,
         paused: activeRound.paused === true,
+        playingOn: activeRound.playingOn === true,
         currentSongRevealed: activeRound.currentSongRevealed,
         // Story 14-3 AC-3: zero playbackStartedAt on reconnect into a won round so
         // the playback bar renders hidden behind the Win Overlay (not stale/maxed).

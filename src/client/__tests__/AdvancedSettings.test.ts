@@ -211,3 +211,17 @@ describe('AdvancedSettings — live mode', () => {
     expect(heading()).toBe('Song Length - about 15-minute games')
   })
 })
+
+describe('AdvancedSettings — after a win', () => {
+  it('says the change applies to the next round', async () => {
+    const { default: AdvancedSettings } = await import('../components/AdvancedSettings.svelte')
+    const api = await import('../lib/api.ts')
+    vi.mocked(api.patchRoundConfig).mockResolvedValue({ ok: true } as Response)
+    const { getByRole, findByText } = render(AdvancedSettings, {
+      mode: 'live', code: 'ABCD', roundOver: true, clipDuration: 30, startOffset: 60,
+      titleRevealDelay: 5, audioPreset: 'minimal', allowCasualMode: false,
+    })
+    await fireEvent.click(getByRole('button', { name: '45s' }))
+    expect(await findByText('Saved — applies to next round')).toBeTruthy()
+  })
+})

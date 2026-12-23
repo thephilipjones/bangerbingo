@@ -519,3 +519,150 @@ describe('Spotify refusing a command', () => {
     expect(vi.mocked(globalThis.fetch).mock.calls.filter((c) => String(c[0]).includes('/pause?'))).toHaveLength(1)
   })
 })
+
+describe('running out of songs', () => {
+  let plays: { uris?: string[]; position_ms?: number }[]
+  let pauses: number
+  let spotifyPlayer: () => Response
+
+  beforeEach(() => {
+    plays = []
+    pauses = 0
+    spotifyPlayer = () => new Response(null, { status: 204 })
+    vi.mocked(globalThis.fetch).mockImplementation(async (url, init) => {
+      if (init?.method !== 'PUT') return spotifyPlayer()
+      if (String(url).includes('/play?')) plays.push(JSON.parse(init.body as string))
+      if (String(url).includes('/pause?')) pauses++
+      return new Response(null, { status: 204 })
+    })
+  })
+
+  async function lastSongEnded(code = 'AAAA') {
+    const state = room(code)
+    state.guests.set('Bob', socket())
+    await post(`${code}/round`, config)
+    const round = state.currentRound!
+    round.playlist = round.playlist.slice(0, 5)
+    await post(`${code}/round/play`)
+    await vi.advanceTimersByTimeAsync(4 * 20_000)
+    expect(plays.at(-1)!.uris).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(20_000)
+    return { state, round, uris: round.playlist.map((t) => `spotify:track:${t.id}`) }
+  }
+
+  function bobWins(round: NonNullable<RoomState['currentRound']>) {
+    const card = round.cards.get('Bob')!
+    round.songHistory = card.map((t, i) => ({ ...t, songIndex: i }))
+    return post('AAAA/round/claim', { playerName: 'Bob', claimedTileIds: card.slice(0, 5).map((t) => t.trackId) })
+  }
+
+  it('hands Spotify every song again, the last one heard at the end, then leaves it alone', async () => {
+    const { state, uris } = await lastSongEnded()
+    expect(sent(state.host, 'songs:exhausted')).toEqual([{ type: 'songs:exhausted', playingOn: true }])
+    const list = plays.at(-1)!.uris!
+    expect([...list].sort()).toEqual([...uris].sort())
+    expect(list.at(-1)).toBe(uris.at(-1))
+
+    const before = plays.length
+    await vi.advanceTimersByTimeAsync(30 * 60_000)
+    expect(plays).toHaveLength(before)
+  })
+
+  it('pauses, resumes where it was, and moves on with Next', async () => {
+    const { state, round } = await lastSongEnded()
+    const before = pauses
+    expect((await post('AAAA/round/pause')).status).toBe(200)
+    expect(round.paused).toBe(true)
+    expect(pauses).toBe(before + 1)
+
+    expect((await post('AAAA/round/play')).status).toBe(200)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(plays.at(-1)).toEqual({})
+    expect(sent(state.host, 'songs:exhausted')).toHaveLength(2)
+
+    expect((await post('AAAA/round/next')).status).toBe(200)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(plays.at(-1)!.uris).toHaveLength(5)
+  })
+
+  it('carries on after a win, still under the host\'s control', async () => {
+    const { round } = await lastSongEnded()
+    const before = pauses
+    expect((await bobWins(round)).status).toBe(200)
+    expect(pauses).toBe(before)
+    expect((await post('AAAA/round/pause')).status).toBe(200)
+    expect((await post('AAAA/round/play')).status).toBe(200)
+  })
+
+  it('gives way to the next game', async () => {
+    const { state, round } = await lastSongEnded()
+    await bobWins(round)
+    expect((await post('AAAA/round/next-round')).status).toBe(200)
+    expect((await post('AAAA/round/play')).status).toBe(200)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(plays.at(-1)!.uris).toEqual([`spotify:track:${state.currentRound!.playlist[0].id}`])
+  })
+
+  it('is not dragged back to the last song when the host reconnects', async () => {
+    await lastSongEnded()
+    spotifyPlayer = () => Response.json({ device: { id: 'dev', name: 'd', type: 'Computer' }, item: { uri: 'spotify:track:t59' }, is_playing: true, progress_ms: 5 })
+    const before = plays.length
+    expect(await (await post('AAAA/host/resume')).json()).toMatchObject({ state: 'ok' })
+    expect(plays).toHaveLength(before)
+  })
+
+  it('moves the whole list to a device picked meanwhile', async () => {
+    await lastSongEnded()
+    expect((await post('AAAA/player/device', { deviceId: 'speaker', deviceType: 'Speaker' })).status).toBe(200)
+    expect(plays.at(-1)!.uris).toHaveLength(5)
+  })
+
+  it('stops for a game in another of the host\'s rooms', async () => {
+    const { round } = await lastSongEnded()
+    room('BBBB')
+    await post('BBBB/round', config)
+    await post('BBBB/round/play')
+    expect(round.paused).toBe(true)
+  })
+
+  it('stops when the session is deleted', async () => {
+    await lastSongEnded()
+    const before = pauses
+    expect((await app.request('/api/rooms/AAAA', { method: 'DELETE', headers })).status).toBe(204)
+    expect(pauses).toBe(before + 1)
+  })
+})
+
+describe('changing settings on the win screen', () => {
+  const patch = (body: unknown) => app.request('/api/rooms/AAAA/round-config', { method: 'PATCH', headers, body: JSON.stringify(body) })
+
+  async function wonRound() {
+    const state = room('AAAA')
+    state.guests.set('Bob', socket())
+    await post('AAAA/round', { ...config, allowCasualMode: true })
+    const round = state.currentRound!
+    const card = round.cards.get('Bob')!
+    round.songHistory = card.map((t, i) => ({ ...t, songIndex: i }))
+    await post('AAAA/round/claim', { playerName: 'Bob', claimedTileIds: card.slice(0, 5).map((t) => t.trackId) })
+    return state
+  }
+
+  it('applies them to the next round and leaves this win screen alone', async () => {
+    const state = await wonRound()
+    const changes = { clipDuration: 45, titleRevealDelay: 5, audioPreset: 'hype', startOffset: 15 }
+    expect((await patch(changes)).status).toBe(200)
+    expect(sent(state.guests.get('Bob')!, 'round-config:changed')).toEqual([])
+
+    expect((await post('AAAA/round/next-round')).status).toBe(200)
+    expect(sent(state.guests.get('Bob')!, 'round:start').at(-1)).toMatchObject(changes)
+  })
+
+  it('turns Casual Mode off for everyone, and gives it back', async () => {
+    const state = await wonRound()
+    state.playerCasualModes.set('Bob', true)
+    await patch({ allowCasualMode: false })
+    expect(state.playerCasualModes.get('Bob')).toBe(false)
+    await patch({ allowCasualMode: true })
+    expect(state.playerCasualModes.get('Bob')).toBe(true)
+  })
+})

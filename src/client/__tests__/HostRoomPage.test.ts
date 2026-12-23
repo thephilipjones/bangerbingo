@@ -187,6 +187,34 @@ describe('Tap to resume', () => {
   })
 })
 
+describe('when the songs run out', () => {
+  const button = (view: Awaited<ReturnType<typeof mountHost>>['view'], name: string) => view.queryByRole('button', { name })
+
+  it('shows that music plays on, with working controls, also after a win', async () => {
+    vi.spyOn(audio, 'playWinAudio').mockImplementation(() => {})
+    const { view, ws } = await mountHost()
+    await send(ws, playingRound)
+    await send(ws, { type: 'songs:exhausted', playingOn: true })
+    expect(view.queryByText('All songs played')).toBeTruthy()
+
+    await send(ws, win)
+    await fireEvent.click(button(view, 'Pause')!)
+    expect(count(post('/round/pause'))).toBe(1)
+    await send(ws, { type: 'song:pause', songIndex: 4 })
+    expect(button(view, 'Play')).toBeTruthy()
+
+    await send(ws, { ...roundStart, roundNumber: 2, songHistory: [], paused: false })
+    expect(view.queryByText('All songs played')).toBeNull()
+  })
+
+  it('is still shown after a reconnect', async () => {
+    const { view, ws } = await mountHost()
+    await send(ws, { ...playingRound, playingOn: true })
+    expect(view.queryByText('All songs played')).toBeTruthy()
+    expect(button(view, 'Pause')).toBeTruthy()
+  })
+})
+
 describe('Let It Ride', () => {
   beforeEach(() => { vi.spyOn(audio, 'playWinAudio').mockImplementation(() => {}) })
 

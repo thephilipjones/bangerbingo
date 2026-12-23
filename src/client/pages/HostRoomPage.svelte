@@ -34,11 +34,13 @@
   // Host-only state
   let currentTrack = $state<{ title: string; artist: string } | null>(null)
   let isPlaying = $state(false)
+  // Out of songs: Spotify plays the round's songs again, in an order only it knows.
+  let playingOn = $state(false)
   let wsState = $state<WsState>('connecting')
   let sdkReady = $state(false)
   let playbackFailed = $state<'play' | 'pause' | null>(null)
   // Each of these supersedes the command that failed, so its banner is stale.
-  const PLAYBACK_MOVED_ON = new Set(['song:start', 'song:pause', 'round:start', 'round:win', 'round:end', 'session:end'])
+  const PLAYBACK_MOVED_ON = new Set(['song:start', 'song:pause', 'songs:exhausted', 'round:start', 'round:win', 'round:end', 'session:end'])
   // Not round:start: a reconnect resends it, and it can land after /host/resume has answered.
   const RESUME_CHIP_OUTDATED = new Set(['song:start', 'round:win', 'round:end', 'songs:exhausted'])
   let sdkFailed = $state(false)
@@ -623,6 +625,7 @@
           try { playWinAudio(game.audioPreset) } catch (e) { if (!(e instanceof DOMException && e.name === 'NotAllowedError')) throw e }
         } else if (data.type === 'round:start') {
           isPlaying = false
+          playingOn = data.playingOn === true
           nextRoundError = null
           clearTimeout(nextRoundErrorTimer)
           const history = (data as Record<string, unknown>).songHistory as Array<{ trackId: string; title: string; artist: string }> | undefined
@@ -671,13 +674,18 @@
           currentTrack = { title: data.title, artist: data.artist }
           currentTrackId = data.trackId
           isPlaying = true
+          playingOn = false
           pendingAutoPlay = false
           awaitingFirstStart = false
-        } else if (data.type === 'song:pause' || data.type === 'songs:exhausted') {
+        } else if (data.type === 'songs:exhausted') {
+          playingOn = data.playingOn === true
+          isPlaying = playingOn
+          awaitingFirstStart = false
+        } else if (data.type === 'song:pause') {
           isPlaying = false
           awaitingFirstStart = false
         } else if (data.type === 'round:win') {
-          isPlaying = false
+          if (!playingOn) isPlaying = false
           awaitingFirstStart = false
         } else if (data.type === 'round:end') {
           pendingAutoPlay = false
@@ -857,13 +865,13 @@
 </div>
 
 <HostMiniPlayer
-  {currentTrack}
+  currentTrack={playingOn ? { title: 'All songs played', artist: 'Playing on until next game' } : currentTrack}
   {isPlaying}
   {sdkReady}
   {sdkFailed}
-  {currentTrackId}
+  currentTrackId={playingOn ? null : currentTrackId}
   titleRevealDelay={game.titleRevealDelay}
-  currentRevealed={game.currentRevealed}
+  currentRevealed={playingOn || game.currentRevealed}
   onPlayPause={handlePlayPause}
   onNext={handleNext}
   onGearClick={() => { showControls = true }}
@@ -930,6 +938,7 @@
     onStartNewRound={handleStartNewRound}
     onHostManagement={handleSessionEnd}
     roundActive={game.tiles.length > 0}
+    roundOver={game.winData !== null}
     playerCount={game.playerCount}
     clipDuration={game.clipDuration}
     startOffset={game.startOffset}
