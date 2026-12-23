@@ -16,6 +16,7 @@
     code,
     clipDuration,
     startOffset,
+    mobilePlayer = false,
     titleRevealDelay,
     audioPreset,
     allowCasualMode,
@@ -32,6 +33,7 @@
     code?: string
     clipDuration: ClipDuration
     startOffset: StartOffset
+    mobilePlayer?: boolean
     titleRevealDelay: TitleRevealDelay
     audioPreset: AudioPreset
     allowCasualMode: boolean
@@ -62,9 +64,10 @@
     { value: 30, label: '30s in' },
     { value: 60, label: '60s in' },
   ]
-  // Full songs always play from the beginning; the saved choice returns with a timed clip.
-  const isFull = $derived(clipDuration === 'full')
-  const shownStart = $derived(isFull ? 0 : startOffset)
+  // Full songs, and Spotify's phone app, always play from the beginning. The saved
+  // choice comes back with a timed clip on another device.
+  const startLocked = $derived(clipDuration === 'full' || mobilePlayer)
+  const shownStart = $derived(startLocked ? 0 : startOffset)
 
   const REVEAL_OPTIONS: { value: TitleRevealDelay; label: string }[] = [
     { value: 0, label: 'Now' },
@@ -287,7 +290,9 @@
     <div class="row-header">
       <h3 class="option-label">Start Point</h3>
       <InfoTooltip label="Start Point" text={TOOLTIPS.startOffset} />
-      {#if mode === 'live'}
+      {#if mobilePlayer}
+        <p class="saved-pill">Not available on mobile</p>
+      {:else if mode === 'live'}
         {#if savedFlags.startOffset}
           <p class="saved-pill" role="status">{SAVED_COPY.startOffset}</p>
         {:else if errorMsgs.startOffset}
@@ -301,7 +306,7 @@
           type="button"
           class="pill"
           class:selected={shownStart === opt.value}
-          disabled={isFull}
+          disabled={startLocked}
           onclick={() => selectStartOffset(opt.value)}
           aria-pressed={shownStart === opt.value}
         >{opt.label}</button>

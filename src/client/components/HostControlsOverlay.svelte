@@ -15,6 +15,7 @@
     roundActive,
     clipDuration,
     startOffset,
+    mobilePlayer,
     titleRevealDelay,
     audioPreset,
     allowCasualMode,
@@ -34,6 +35,7 @@
     roundActive: boolean
     clipDuration: ClipDuration
     startOffset: StartOffset
+    mobilePlayer: boolean
     titleRevealDelay: TitleRevealDelay
     audioPreset: AudioPreset
     allowCasualMode: boolean
@@ -69,6 +71,7 @@
           {code}
           {clipDuration}
           {startOffset}
+          {mobilePlayer}
           {titleRevealDelay}
           {audioPreset}
           {allowCasualMode}

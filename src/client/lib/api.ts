@@ -136,10 +136,10 @@ export async function getDevices(code: string, signal?: AbortSignal): Promise<{ 
   return res.json()
 }
 
-export async function postSetDevice(code: string, deviceId: string): Promise<Response> {
+export async function postSetDevice(code: string, deviceId: string, deviceType: string): Promise<Response> {
   return fetch(`/api/rooms/${code}/player/device`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ deviceId }),
+    body: JSON.stringify({ deviceId, deviceType }),
   })
 }

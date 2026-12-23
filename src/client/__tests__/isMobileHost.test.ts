@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { isMobileHost } from '../lib/isMobileHost.ts'
+import { isMobileHost, isMobilePlayer } from '../lib/isMobileHost.ts'
 
 // Each test mutates window + navigator globals; reset in afterEach so other
 // tests don't inherit the mock state.
@@ -74,5 +74,18 @@ describe('isMobileHost', () => {
     stubInnerWidth(1366) // landscape iPad
     expect(isMobileHost()).toBe(true)
     Object.defineProperty(navigator, 'platform', { value: '', configurable: true })
+  })
+})
+
+describe('isMobilePlayer', () => {
+  it.each([
+    [{ type: 'Smartphone' }, false, true],
+    [{ type: 'Tablet' }, false, true],
+    [{ type: 'Computer' }, true, false], // phone in hand, music on the laptop
+    [{ type: 'Speaker' }, true, false],
+    [null, true, true],
+    [null, false, false],
+  ])('%j with mobileHost %s → %s', (device, mobileHost, expected) => {
+    expect(isMobilePlayer(device, mobileHost)).toBe(expected)
   })
 })

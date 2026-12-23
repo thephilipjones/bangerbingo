@@ -19,7 +19,7 @@
   import type { SpotifyDevice } from '../lib/api.ts'
   import { readHostPrefs, writeHostPrefs } from '../lib/hostPrefs.ts'
   import { createWsClient, type WsClient, type WsState } from '../lib/wsClient.ts'
-  import { isMobileHost } from '../lib/isMobileHost.ts'
+  import { isMobileHost, isMobilePlayer } from '../lib/isMobileHost.ts'
   import { shouldFlushPending, type PendingPlayAction } from '../lib/pendingPlayAction.ts'
   import { playWinAudio } from '../lib/winAudio.ts'
 
@@ -79,6 +79,7 @@
 
   // Story 12-2: mobile-first branch state
   const mobileHost = isMobileHost()
+  const mobilePlayer = $derived(isMobilePlayer(selectedDevice, mobileHost))
   // On mobile the Spotify app is the player — there's no SDK to wait for, so
   // treat the "audio ready" gate as satisfied from the start. This lets play,
   // pause, autoplay, and the "Connecting to Spotify audio…" hint not block.
@@ -283,7 +284,7 @@
     const prevDevice = selectedDevice
     selectedDevice = { id: deviceId, name: device.name, type: device.type }
     try {
-      const res = await postSetDevice(code, deviceId).catch(() => null)
+      const res = await postSetDevice(code, deviceId, device.type).catch(() => null)
       if (res && res.ok) {
         if (source === 'chip') {
           clearTimeout(confirmPillTimer)
@@ -443,7 +444,7 @@
         return
       }
       const deviceId = pick.id
-      const res = await postSetDevice(code, deviceId).catch(() => null)
+      const res = await postSetDevice(code, deviceId, pick.type).catch(() => null)
       if (ctrl.signal.aborted) return
       if (res && res.ok) {
         selectedDevice = { id: deviceId, name: pick.name, type: pick.type }
@@ -546,7 +547,7 @@
           // alone isn't enough — without this POST the server keeps routing to
           // the browser while the chip claims otherwise, so a refresh mid-session
           // silently moves audio off the host's speaker.
-          const res = await postSetDevice(code, hit.id).catch(() => null)
+          const res = await postSetDevice(code, hit.id, hit.type).catch(() => null)
           if (ctrl.signal.aborted) return
           if (!res || !res.ok) console.warn('[host] could not re-pin saved device', hit.id)
         })
@@ -857,6 +858,7 @@
     {code}
     initialHostName={hostName}
     roundActive={game.tiles.length > 0 && game.winData === null}
+    {mobilePlayer}
     onClose={() => { isRoundConfigOpen = false }}
     onStarted={(name) => {
       if (name) hostName = name
@@ -875,6 +877,7 @@
     roundActive={game.tiles.length > 0}
     clipDuration={game.clipDuration}
     startOffset={game.startOffset}
+    {mobilePlayer}
     titleRevealDelay={game.titleRevealDelay}
     audioPreset={game.audioPreset}
     allowCasualMode={game.allowCasualMode}

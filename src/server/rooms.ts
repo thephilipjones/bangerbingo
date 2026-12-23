@@ -26,6 +26,16 @@ function currentClip(round: RoundState): ClipWindow {
   return round.currentClip ?? clipWindow(round.config, round.playlist[round.currentSongIndex])
 }
 
+// The Spotify app on phones accepts a play command but ignores its position_ms and
+// starts at 0:00 (seen on iPhone; a seek afterwards is audible and unreliable). So
+// songs there start at the beginning, and the clip window has to say so or the
+// checks against Spotify's position go wrong. Call before each fresh play command.
+function freshStartMs(roomState: RoomState, round: RoundState): number {
+  const mobile = roomState.activeDeviceType === 'Smartphone' || roomState.activeDeviceType === 'Tablet'
+  if (mobile) round.currentClip = { ...currentClip(round), startMs: 0 }
+  return currentClip(round).startMs
+}
+
 function clearRoundTimers(round: RoundState): void {
   clearTimeout(round.timers.autoAdvance)
   clearTimeout(round.timers.reveal)
@@ -253,6 +263,7 @@ export async function adoptDeviceDrift(roomCode: string, roomState: RoomState): 
   } | null
   const device = body?.device
   const reported = typeof device?.id === 'string' && device.id !== '' ? device.id : null
+  if (reported && reported === roomState.activeDeviceId && device?.type) roomState.activeDeviceType = device.type
   if (!reported || reported === roomState.activeDeviceId) {
     console.log(`[spotify:drift] code=${roomCode} status=${res.status} reported=${reported ?? 'none'}${device?.name ? ` (${device.name})` : ''} active=${roomState.activeDeviceId ?? 'none'} action=keep`)
     return
@@ -260,6 +271,7 @@ export async function adoptDeviceDrift(roomCode: string, roomState: RoomState): 
 
   const previous = roomState.activeDeviceId ?? 'none'
   roomState.activeDeviceId = reported
+  roomState.activeDeviceType = device?.type
   // A move the host made in the Spotify app is as deliberate as one made in our
   // picker, so pin it — unless they moved back to the browser player, which the
   // SDK is entitled to re-register on its own.
@@ -378,56 +390,6 @@ export function replayAutoMarksToSocket(
   } catch { /* ignore broken socket */ }
 }
 
-const START_CHECK_DELAYS_MS = [1_000, 1_500, 2_000]
-const START_TOLERANCE_MS = 2_000
-
-// Some Spotify apps (seen on iPhone) accept a play command but ignore its
-// position_ms and start at 0:00. Once the song is audible, seek if it is playing
-// from before the start point. Seeks at most once per call: if the device ignores
-// that too, repeating it would only make the song stutter.
-async function ensureStartPosition(roomCode: string, roomState: RoomState): Promise<void> {
-  const round = roomState.currentRound
-  if (!round || currentClip(round).startMs === 0) return
-  const songIndex = round.currentSongIndex
-  const { startMs } = currentClip(round)
-  const expectedUri = `spotify:track:${round.playlist[songIndex].id}`
-  const stillPlaying = (): boolean =>
-    roomSockets.get(roomCode) === roomState && roomState.currentRound === round
-    && round.active && !round.paused && round.currentSongIndex === songIndex
-
-  let sought = false
-  for (const delay of START_CHECK_DELAYS_MS) {
-    await new Promise((resolve) => setTimeout(resolve, delay).unref())
-    const accessToken = getHostById(roomState.hostUserId)?.access_token
-    if (!stillPlaying() || !accessToken) return
-    const headers = { Authorization: `Bearer ${accessToken}` }
-    try {
-      const res = await spotifyFetch('https://api.spotify.com/v1/me/player', { headers }, 3_000)
-      if (res.status !== 200) continue
-      const body = await res.json() as {
-        device?: { id?: string | null; type?: string } | null
-        item?: { uri?: string } | null
-        progress_ms?: number | null
-        is_playing?: boolean
-      }
-      if (body.item?.uri !== expectedUri || !body.is_playing || typeof body.progress_ms !== 'number') continue
-      const early = body.progress_ms < startMs - START_TOLERANCE_MS
-      console.log(`[spotify:start-check] code=${roomCode} songIndex=${songIndex} device=${body.device?.type} start=${startMs} reported=${body.progress_ms} sought=${sought} early=${early}`)
-      if (!early || sought) return
-      if (!stillPlaying()) return
-      // Join where the clip timer has got to, so the clip still ends on time.
-      const positionMs = startMs + (round.clipStartedAt === undefined ? 0 : Date.now() - round.clipStartedAt)
-      const deviceId = body.device?.id ?? roomState.activeDeviceId
-      const query = `position_ms=${positionMs}${deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : ''}`
-      sought = true
-      const seekRes = await spotifyFetch(`https://api.spotify.com/v1/me/player/seek?${query}`, { method: 'PUT', headers }, 3_000)
-      if (!seekRes.ok) console.error(`[spotify:seek] ${seekRes.status}`, await seekRes.text().catch(() => ''))
-    } catch (err) {
-      console.warn(`[spotify:start-check] code=${roomCode} failed —`, err)
-    }
-  }
-}
-
 function startSong(roomCode: string, roomState: RoomState, songIndex: number): void {
   const round = roomState.currentRound!
 
@@ -466,6 +428,7 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   if (isTrackChange) {
     round.currentSongRevealed = round.config.titleRevealDelay === 0
     round.currentClip = clipWindow(round.config, track)
+    freshStartMs(roomState, round)
   }
   round.paused = false
   const clip = currentClip(round)
@@ -500,7 +463,7 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   // Resume-from-pause omits `uris` so Spotify resumes at the current position rather than restarting.
   // The retryBuildRequest fallback (used after 404 device-reactivation) always includes uris+position_ms
   // because a dormant device loses its playback context and needs a full restart to produce audio.
-  const startRequest = playTrackRequest(track.id, clip.startMs + elapsedMs)
+  let startRequest = playTrackRequest(track.id, clip.startMs + elapsedMs)
   const signal = beginPlaybackCommand(roomState)
 
   console.log('[spotify:play]', {
@@ -516,7 +479,11 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
   // one we held a moment ago. Still fire-and-forget as a whole: the song:start
   // broadcast above has already gone out and must not wait on Spotify.
   void (async () => {
-    if (isTrackChange) await adoptDeviceDrift(roomCode, roomState)
+    if (isTrackChange) {
+      await adoptDeviceDrift(roomCode, roomState)
+      if (signal.aborted || roomState.currentRound !== round) return
+      startRequest = playTrackRequest(track.id, freshStartMs(roomState, round)) // the device may have changed
+    }
 
     if (needsDefensivePause) {
       await callSpotifyOnDevice(roomCode, roomState, 'pause', { signal, buildRequest: pauseRequest, bestEffort: true })
@@ -527,7 +494,6 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
       buildRequest: isTrackChange ? startRequest : resumeRequest,
       retryBuildRequest: startRequest,
     })
-    if (isTrackChange && !signal.aborted) await ensureStartPosition(roomCode, roomState)
   })().catch((err) => console.error('[spotify:play]', err))
 
   // P4: capture roundNumber so stale timers from a previous round don't fire against a new one
@@ -947,7 +913,7 @@ roomsRouter.post('/rooms/:code/round/sync', requireAuth, (ctx) => {
     void callSpotifyOnDevice(code, roomState!, 'play', {
       signal,
       buildRequest: playTrackRequest(round.playlist[round.currentSongIndex].id, currentClip(round).startMs + elapsedMs),
-    }).then(() => { if (!signal.aborted) return ensureStartPosition(code, roomState!) })
+    })
   }
 
   return ctx.json({})
@@ -993,6 +959,7 @@ const handleSetPlayerDevice = (source: 'host' | 'sdk') => async (ctx: Context<Au
   if (!roomState) return ctx.json({ message: 'Room session not active' }, 503)
 
   const newId: string = body.deviceId
+  const newType: string | undefined = source === 'sdk' ? 'Computer' : typeof body.deviceType === 'string' ? body.deviceType : undefined
   const round = roomState.currentRound
   const isActivePlaying = !!round && round.active && !round.paused
 
@@ -1010,6 +977,7 @@ const handleSetPlayerDevice = (source: 'host' | 'sdk') => async (ctx: Context<Au
 
   // Same-device no-op during active playback (AC #17)
   if (isActivePlaying && roomState.activeDeviceId === newId) {
+    if (newType) roomState.activeDeviceType = newType
     if (source === 'host' && roomState.deviceExplicit !== true) {
       roomState.deviceExplicit = true
       persistRoomState(code)
@@ -1028,14 +996,19 @@ const handleSetPlayerDevice = (source: 'host' | 'sdk') => async (ctx: Context<Au
       // resume whatever was last playing on the new device instead of the BB song
       // (the "test song" activation problem on mobile).
       const prevDeviceId = roomState.activeDeviceId
+      const prevDeviceType = roomState.activeDeviceType
+      const prevClip = round!.currentClip
       roomState.activeDeviceId = newId
-      const ok = await reissueExpectedTrack(code, roomState, expectedTrack.id, currentClip(round!).startMs, freshHost.access_token)
+      roomState.activeDeviceType = newType
+      const ok = await reissueExpectedTrack(code, roomState, expectedTrack.id, freshStartMs(roomState, round!), freshHost.access_token)
       if (!ok) {
         console.error('[spotify:transfer] reissue failed', { code, source, deviceId: newId })
         // An explicit pick that can't be transferred to is a real dead end — tell
         // the host so they can choose another device.
         if (source === 'host') {
           roomState.activeDeviceId = prevDeviceId
+          roomState.activeDeviceType = prevDeviceType
+          round!.currentClip = prevClip
           return ctx.json({ message: 'Device unavailable — pick another' }, 502)
         }
         // An SDK registration is not a request to move audio, so its failure must
@@ -1051,6 +1024,7 @@ const handleSetPlayerDevice = (source: 'host' | 'sdk') => async (ctx: Context<Au
   }
 
   roomState.activeDeviceId = newId
+  roomState.activeDeviceType = newType
   if (source === 'host') roomState.deviceExplicit = true
   persistRoomState(code)
   return ctx.json({ adopted: true, activeDeviceId: newId })
@@ -1175,6 +1149,7 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
 
   // Adopt a new active device whenever the server's view differs. This covers
   // the case where the user transferred playback from Spotify directly.
+  roomState.activeDeviceType = spotifyDevice.type
   if (roomState.activeDeviceId !== device.id) {
     roomState.activeDeviceId = device.id
     // A device the host moved to inside the Spotify app is as deliberate as one
@@ -1227,7 +1202,7 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
       console.log(`[host:resume] code=${code} state=ok device=${device.id} (round advanced mid-resume)`)
       return ctx.json({ state: 'ok', device: spotifyDevice, track: spotifyTrackUri, position: spotifyPositionMs, isPlaying: spotifyIsPlaying })
     }
-    const reissueStartOffsetMs = currentClip(round).startMs
+    const reissueStartOffsetMs = freshStartMs(roomState, round)
     const reissueOk = await reissueExpectedTrack(code, roomState, expectedTrack.id, reissueStartOffsetMs, freshHost.access_token)
     if (!reissueOk) {
       console.log(`[host:resume] code=${code} state=drift-unresolvable device=${device.id}`)
@@ -1313,7 +1288,6 @@ async function reissueExpectedTrack(
       console.error(`[host:resume] reissue ${res.status} code=${code}`)
       return false
     }
-    void ensureStartPosition(code, roomState)
     return true
   } catch (err) {
     console.error('[host:resume] reissue fetch failed', err)

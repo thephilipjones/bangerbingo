@@ -97,6 +97,7 @@ export interface RoomState {
   pendingRound?: RoundConfig
   currentRound?: RoundState
   activeDeviceId?: string
+  activeDeviceType?: string // Spotify's name for it: 'Computer', 'Smartphone', 'Speaker'…
   // Last device id the host browser's Web Playback SDK reported via `ready`.
   // Tracked separately from activeDeviceId so a re-fired `ready` (reconnect,
   // reinit, tab refresh) can be told apart from a deliberate device choice.
@@ -140,6 +141,7 @@ export function persistRoomState(code: string): void {
     hostHasEverConnected: room.hostHasEverConnected,
     pendingRound: room.pendingRound,
     activeDeviceId: room.activeDeviceId,
+    activeDeviceType: room.activeDeviceType,
     browserSdkDeviceId: room.browserSdkDeviceId,
     deviceExplicit: room.deviceExplicit,
     // Story 13-2: persist Casual Mode so opt-ins survive server restart.
@@ -198,6 +200,7 @@ export function rehydrateRooms(): void {
       guests: new Map(),
       pendingRound: snap.pendingRound && { startOffset: DEFAULT_START_OFFSET, ...snap.pendingRound },
       activeDeviceId: snap.activeDeviceId ?? snap.sdkDeviceId,
+      activeDeviceType: snap.activeDeviceType,
       browserSdkDeviceId: snap.browserSdkDeviceId,
       deviceExplicit: snap.deviceExplicit === true,
       sessionStats: emptySessionStats(),

@@ -15,6 +15,7 @@
   import { DEFAULT_START_OFFSET, readHostPrefs, writeHostPrefs } from '../lib/hostPrefs.ts'
   import AdvancedSettings from './AdvancedSettings.svelte'
   import { useOverlay } from '../lib/useOverlay.svelte.ts'
+  import { isMobileHost } from '../lib/isMobileHost.ts'
   import { extractPlaylistId } from '../lib/playlistUrl.ts'
 
   function ticketIn(_node: Element) {
@@ -61,6 +62,7 @@
     code,
     initialHostName,
     roundActive = false,
+    mobilePlayer = isMobileHost(),
     topOffset,
     onClose,
     onStarted,
@@ -69,6 +71,7 @@
     code: string
     initialHostName: string | null
     roundActive?: boolean
+    mobilePlayer?: boolean
     topOffset?: number
     onClose: () => void
     onStarted: (submittedHostName: string | null) => void
@@ -526,6 +529,7 @@
             mode="pre-round"
             {clipDuration}
             {startOffset}
+            {mobilePlayer}
             {titleRevealDelay}
             {audioPreset}
             {allowCasualMode}

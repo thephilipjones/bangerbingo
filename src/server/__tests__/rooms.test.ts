@@ -4195,7 +4195,7 @@ describe('POST /api/rooms/:code/host/resume', () => {
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(spotifyPlayerResponse({
-        device: { id: 'dev', name: 'Phone', type: 'Smartphone', is_active: true },
+        device: { id: 'dev', name: 'Laptop', type: 'Computer', is_active: true },
         item: { uri: 'spotify:track:unexpected' },
         progress_ms: 12_345,
         is_playing: true,
@@ -4467,14 +4467,12 @@ describe('start point', () => {
   let spotify: { uri?: string; positionMs: number }
   let plays: { uris?: string[]; position_ms?: number }[]
   let sent: Record<string, unknown>[]
-  let seeks: string[]
 
   beforeEach(async () => {
     initDb(':memory:')
     roomSockets.clear()
     vi.useFakeTimers()
     vi.spyOn(console, 'log').mockImplementation(() => {})
-    seeks = []
     songMs = 180_000
     spotify = { positionMs: 0 }
     plays = []
@@ -4483,7 +4481,6 @@ describe('start point', () => {
     vi.spyOn(spotifyModule, 'getPlaylistTracks').mockImplementation(async () => makeTracksLocal(30, songMs))
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
       if (String(url).includes(PLAY)) plays.push(JSON.parse(String(init?.body)))
-      if (String(url).includes('/me/player/seek')) seeks.push(String(url))
       if (String(url).endsWith('/me/player') && !init?.method && spotify.uri) {
         return new Response(JSON.stringify({
           device: { id: 'laptop', name: 'Laptop', type: 'Computer', is_active: true },
@@ -4623,61 +4620,71 @@ describe('start point', () => {
     expect(round().config.startOffset).toBe(30)
   })
 
-  describe('when the device ignores position_ms (iPhone)', () => {
-    const song = (i: number) => `spotify:track:${round().playlist[i].id}`
+  describe('on a phone, which ignores position_ms', () => {
+    const setDevice = (deviceId: string, deviceType: string) => call('player/device', { deviceId, deviceType })
+    const report = (type: string, positionMs: number, uri = `spotify:track:${round().playlist[round().currentSongIndex].id}`) =>
+      vi.mocked(globalThis.fetch).mockImplementation(async (url, init) => {
+        if (String(url).includes(PLAY)) plays.push(JSON.parse(String(init?.body)))
+        if (!String(url).endsWith('/me/player') || init?.method) return new Response(null, { status: 204 })
+        return new Response(JSON.stringify({
+          device: { id: 'laptop', name: 'X', type, is_active: true }, item: { uri }, progress_ms: positionMs, is_playing: true,
+        }), { status: 200 })
+      })
 
-    it('seeks once to where the clip timer has got to, and leaves the timer alone', async () => {
+    it.each(['Smartphone', 'Tablet'])('starts at 0 on a %s and keeps the clip length', async (type) => {
+      await setDevice('phone', type)
       await startRound({ clipDuration: 30, startOffset: 60 })
       await call('round/play')
-      spotify = { uri: song(0), positionMs: 900 }
-      await vi.advanceTimersByTimeAsync(10_000) // the position never changes: the seek was ignored too
-      expect(seeks).toEqual(['https://api.spotify.com/v1/me/player/seek?position_ms=61000&device_id=laptop'])
+      expect(plays).toEqual([{ uris: [`spotify:track:${round().playlist[0].id}`], position_ms: 0 }])
+      expect(lastStart()).toMatchObject({ seekPositionMs: 0, effectiveDurationMs: 30_000 })
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(round().currentSongIndex).toBe(1)
+      expect(round().config.startOffset).toBe(60)
+    })
+
+    it.each(['Computer', 'Speaker'])('still uses the start point on a %s', async (type) => {
+      await setDevice('other', type)
+      await startRound({ startOffset: 60 })
+      await call('round/play')
+      expect(plays[0].position_ms).toBe(60_000)
+    })
+
+    it('uses the device Spotify reports when it differs from what we knew', async () => {
+      await startRound({ startOffset: 60 })
+      report('Smartphone', 0, 'spotify:track:other')
+      await call('round/play')
+      expect(plays[0].position_ms).toBe(0)
+      expect(round().currentClip!.startMs).toBe(0)
+    })
+
+    it('reopening the page mid-song does not extend the clip', async () => {
+      await setDevice('laptop', 'Smartphone')
+      await startRound({ clipDuration: 30, startOffset: 60 })
+      await call('round/play')
       await vi.advanceTimersByTimeAsync(20_000)
+      report('Smartphone', 20_000)
+      expect((await (await call('host/resume')).json()).state).toBe('ok')
+      await vi.advanceTimersByTimeAsync(10_000)
       expect(round().currentSongIndex).toBe(1)
     })
 
-    it('waits for Spotify to report the new song before judging its position', async () => {
-      await startRound({ startOffset: 30 })
-      spotify = { uri: 'spotify:track:previous', positionMs: 5_000 }
+    it('moving to a phone mid-song in the Spotify app does not skip the song', async () => {
+      await startRound({ clipDuration: 30, startOffset: 60 })
       await call('round/play')
-      await vi.advanceTimersByTimeAsync(1_000)
-      expect(seeks).toEqual([])
-      spotify = { uri: song(0), positionMs: 2_000 }
-      await vi.advanceTimersByTimeAsync(1_500)
-      expect(seeks).toHaveLength(1)
-      expect(seeks[0]).toContain('position_ms=32500')
+      await vi.advanceTimersByTimeAsync(5_000)
+      report('Smartphone', 65_000)
+      expect((await (await call('host/resume')).json()).state).toBe('ok')
+      expect(round().currentSongIndex).toBe(0)
     })
 
-    it.each([
-      ['the start point worked', { startOffset: 60 }, 61_000],
-      ['clips start at the beginning', { startOffset: 0 }, 900],
-      ['playing full songs', { clipDuration: 'full', startOffset: 60 }, 900],
-    ])('does not seek when %s', async (_, config, positionMs) => {
-      await startRound(config)
-      await call('round/play')
-      spotify = { uri: song(0), positionMs }
-      await vi.advanceTimersByTimeAsync(10_000)
-      expect(seeks).toEqual([])
-    })
-
-    it.each(['round/pause', 'round/next'])('does not seek the old song after %s', async (action) => {
+    it('picking a device mid-song re-sends it from where that device can start', async () => {
       await startRound({ startOffset: 60 })
       await call('round/play')
-      spotify = { uri: song(0), positionMs: 500 }
-      await call(action)
-      await vi.advanceTimersByTimeAsync(10_000)
-      expect(seeks).toEqual([])
-    })
-
-    it('also corrects a song re-sent after a playback failure', async () => {
-      await startRound({ startOffset: 60 })
-      await call('round/play')
-      await vi.advanceTimersByTimeAsync(10_000)
-      await call('round/sync')
-      spotify = { uri: song(0), positionMs: 800 }
-      await vi.advanceTimersByTimeAsync(1_000)
-      expect(seeks).toHaveLength(1)
-      expect(seeks[0]).toContain('position_ms=71000')
+      await setDevice('phone', 'Smartphone')
+      expect(plays.at(-1)!.position_ms).toBe(0)
+      await setDevice('desk', 'Computer')
+      await call('round/next')
+      expect(plays.at(-1)!.position_ms).toBe(60_000)
     })
   })
 })

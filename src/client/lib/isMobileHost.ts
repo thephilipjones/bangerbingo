@@ -14,3 +14,9 @@ export function isMobileHost(): boolean {
   if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1) return true
   return (navigator.maxTouchPoints ?? 0) > 1 && window.innerWidth < 900
 }
+
+// Whether songs will play through a phone or tablet. Mobile hosts default to
+// their own Spotify app until a device is known.
+export function isMobilePlayer(device: { type: string } | null, mobileHost = isMobileHost()): boolean {
+  return device ? device.type === 'Smartphone' || device.type === 'Tablet' : mobileHost
+}

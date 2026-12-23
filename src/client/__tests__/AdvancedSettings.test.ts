@@ -188,4 +188,16 @@ describe('AdvancedSettings — live mode', () => {
     expect(pill('30s in').disabled).toBe(false)
     expect(pill('30s in').getAttribute('aria-pressed')).toBe('true')
   })
+
+  it('disables the start point on a mobile player and says why', async () => {
+    const { default: AdvancedSettings } = await import('../components/AdvancedSettings.svelte')
+    const { getByRole, getByText } = render(AdvancedSettings, {
+      mode: 'live', code: 'ABCD', clipDuration: 30, startOffset: 60, mobilePlayer: true,
+      titleRevealDelay: 5, audioPreset: 'minimal', allowCasualMode: false,
+    })
+    expect(getByText('Not available on mobile')).toBeTruthy()
+    expect((getByRole('button', { name: '60s in' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(getByRole('button', { name: 'Beginning' }).getAttribute('aria-pressed')).toBe('true')
+    expect((getByRole('button', { name: '45s' }) as HTMLButtonElement).disabled).toBe(false)
+  })
 })
