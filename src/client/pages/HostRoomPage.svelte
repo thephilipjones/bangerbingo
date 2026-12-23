@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte'
   import BingoCard from '../components/BingoCard.svelte'
+  import BoomBoxSheet from '../components/BoomBoxSheet.svelte'
   import PlaybackFailedBanner from '../components/PlaybackFailedBanner.svelte'
   import SdkFailureBanner from '../components/SdkFailureBanner.svelte'
   import GameOverView from '../components/GameOverView.svelte'
@@ -749,6 +750,8 @@
   <PlayersOverlay players={game.players} {hostName} selfName={null} winsByName={game.winsByName} lastRoundWinner={game.lastRoundWinner} showStats={game.showStats} casualModeNames={game.casualModePlayers} onClose={() => { game.showPlayers = false }} onRename={handleRename} isClaiming={game.isClaiming} />
 {/if}
 
+<BoomBoxSheet playing={game.isSongPlaying && game.tiles.length > 0 && game.winData === null} bpm={game.songBpm} />
+
 <div class="host-game" inert={isRoundConfigOpen || undefined}>
   <div class="card-area">
     {#if game.winData !== null}
@@ -783,7 +786,7 @@
         effectiveDurationMs={game.effectiveDurationMs}
         playbackPausedAt={game.pausedAt}
       />
-      <BingoCard tiles={game.tiles} nopeIndex={game.nopeIndex} onTileClick={game.handleTileClick} />
+      <BingoCard tiles={game.tiles} nopeIndex={game.nopeIndex} onTileClick={game.handleTileClick} playing={game.isSongPlaying} />
       {#if game.allowCasualMode && hostName !== null}
         <div class="casual-toggle-row">
           <span class="casual-label">Casual Mode</span>
@@ -994,7 +997,6 @@
     display: flex;
     flex-direction: column;
     min-height: 100dvh;
-    background: var(--bg);
     color: var(--fg);
   }
 

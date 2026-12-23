@@ -326,3 +326,28 @@ describe('Story 12-4 Track C — casualModeOn preservation', () => {
     expect(casualModeOn).toBe(false)
   })
 })
+
+describe('isSongPlaying', () => {
+  it('follows start, pause, resume and exhaustion', () => {
+    let game!: ReturnType<typeof createGameState>
+    const cleanup = $effect.root(() => {
+      game = createGameState({ code: 'ABCD', getPlayerName: () => 'Alice' })
+    })
+    const start = { type: 'song:start', trackId: 't1', title: '', artist: '', albumArtUrl: '', songIndex: 0 }
+    expect(game.isSongPlaying).toBe(false)
+    game.processWsMessage(start)
+    expect(game.isSongPlaying).toBe(true)
+    game.processWsMessage({ type: 'song:pause', songIndex: 0 })
+    expect(game.isSongPlaying).toBe(false)
+    game.processWsMessage(start)
+    expect(game.isSongPlaying).toBe(true)
+    game.processWsMessage({ type: 'songs:exhausted' })
+    expect(game.isSongPlaying).toBe(false)
+
+    game.processWsMessage({ type: 'song:tempo', trackId: 't1', bpm: 117 })
+    expect(game.songBpm).toBe(117)
+    game.processWsMessage({ ...start, trackId: 't2', songIndex: 1 })
+    expect(game.songBpm).toBeNull()
+    cleanup()
+  })
+})

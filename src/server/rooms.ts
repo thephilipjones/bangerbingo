@@ -5,6 +5,7 @@ import { createRoom, getRoomsByHost, getRoomByCode, getHostById, getPlayedSongs,
 import { requireAuth, withFreshToken, type AuthEnv } from './auth.ts'
 import { roomSockets, broadcast, destroyRoom, persistRoomState, CLAIM_PENDING_SENTINEL, type RoundConfig, type ClipDuration, type StartOffset, type TitleRevealDelay, type AudioPreset, type RoundState, type RoomState, type SongHistoryEntry } from './ws.ts'
 import { getPlaylistTracks, SpotifyApiError, type Track } from './music/spotify.ts'
+import { lookupTempo } from './music/tempo.ts'
 import { refreshWithRetry } from './refresh.ts'
 import { spotifyFetch } from './spotifyFetch.ts'
 import { generateCards, type Tile } from './game/cards.ts'
@@ -451,6 +452,12 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
     roundNumber: round.roundNumber,
     currentSongRevealed: round.currentSongRevealed,
     effectiveDurationMs: clip.durationMs,
+  })
+
+  // Decoration only, so it follows whenever it arrives and is skipped if the song has moved on.
+  void lookupTempo(track).then((bpm) => {
+    if (bpm === null || roomState.currentRound !== round || round.currentSongIndex !== songIndex) return
+    broadcast(roomCode, { type: 'song:tempo', trackId: track.id, bpm })
   })
 
   persistRoomState(roomCode)

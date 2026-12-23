@@ -3,6 +3,7 @@
   import { copyRoomCode } from '../lib/ws.ts'
   import Logo from '../lib/components/Logo.svelte'
   import ThemeToggle from '../lib/components/ThemeToggle.svelte'
+  import ViewMenu from './ViewMenu.svelte'
   import PlaybackBar from './PlaybackBar.svelte'
 
   let {
@@ -64,7 +65,10 @@
   </button>
 
   <div class="right-cluster">
-    <ThemeToggle />
+    <div class="view-cluster">
+      <ThemeToggle />
+      <ViewMenu />
+    </div>
     <button class="header-btn" class:active={playersOpen} onclick={onPlayersClick}>
       {playerCount} {playerCount === 1 ? 'Player' : 'Players'}
     </button>
@@ -94,6 +98,12 @@
     gap: 6px;
   }
 
+  .view-cluster {
+    display: flex;
+    align-items: center;
+  }
+  .view-cluster > :global(.view-menu) { margin-left: -6px; }
+
   .header-btn {
     background: none;
     border: var(--rule-thin) solid var(--rule);
@@ -105,6 +115,11 @@
     min-height: 44px;
     min-width: 44px;
     white-space: nowrap;
+  }
+
+  @media (max-width: 380px) {
+    .header-btn { padding: 6px 8px; }
+    .room-code { padding: 6px; }
   }
 
   .header-btn:hover {

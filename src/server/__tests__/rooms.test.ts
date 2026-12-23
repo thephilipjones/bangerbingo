@@ -6,6 +6,10 @@ import type { RoundState, ClipDuration, StartOffset, TitleRevealDelay } from '..
 import type { Track } from '../music/spotify.ts'
 import type { Tile } from '../game/cards.ts'
 
+// Keeps the tempo lookup off the network and out of the fetch counts below.
+const lookupTempo = vi.hoisted(() => vi.fn<() => Promise<number | null>>(async () => null))
+vi.mock('../music/tempo.ts', () => ({ lookupTempo }))
+
 // Must set env vars before importing config/auth/rooms
 vi.stubEnv('SPOTIFY_CLIENT_ID', 'test_client_id')
 vi.stubEnv('SPOTIFY_CLIENT_SECRET', 'test_secret')
@@ -1359,6 +1363,31 @@ describe('POST /api/rooms/:code/round/next', () => {
     // but we should NOT get a duplicate from the cancelled timer
     expect(sent.length).toBe(countBeforeTimer + 1)
     expect(JSON.parse(sent[sent.length - 1]).songIndex).toBe(2)
+  })
+
+  it('sends the tempo once known, unless the song has changed by then', async () => {
+    seedHost()
+    await seedRoom()
+    const roomState = roomSockets.get('ABCD')!
+    const round = seedActiveRound()
+    round.currentSongIndex = 0
+    const sent: string[] = []
+    roomState.host = { readyState: 1, send: (msg: string) => sent.push(msg) } as unknown as WebSocket
+    const tempos = () => sent.map(m => JSON.parse(m)).filter(m => m.type === 'song:tempo')
+
+    const answers: Array<(bpm: number) => void> = []
+    const pending = () => new Promise<number>(resolve => { answers.push(resolve) })
+    lookupTempo.mockImplementationOnce(pending).mockImplementationOnce(pending)
+    const app = makeApp()
+    const next = () => app.request('/api/rooms/ABCD/round/next', { method: 'POST', headers: { Cookie: sessionCookie() } })
+    await next()
+    await next()
+    expect(answers).toHaveLength(2)
+
+    answers[0](90) // the song that was skipped
+    answers[1](120)
+    await vi.waitFor(() => expect(tempos()).toHaveLength(1))
+    expect(tempos()[0]).toEqual({ type: 'song:tempo', trackId: round.playlist[round.currentSongIndex].id, bpm: 120 })
   })
 
   it('broadcasts songs:exhausted on last track', async () => {

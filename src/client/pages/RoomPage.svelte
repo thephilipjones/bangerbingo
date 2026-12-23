@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte'
   import BingoCard from '../components/BingoCard.svelte'
+  import BoomBoxSheet from '../components/BoomBoxSheet.svelte'
   import GameOverView from '../components/GameOverView.svelte'
   import SongHistoryDrawer from '../components/SongHistoryDrawer.svelte'
   import GuestWaitingRoom from '../components/GuestWaitingRoom.svelte'
@@ -204,6 +205,8 @@
   <PlayersOverlay players={game.players} hostName={currentHostName} selfName={currentName} winsByName={game.winsByName} lastRoundWinner={game.lastRoundWinner} showStats={game.showStats} casualModeNames={game.casualModePlayers} onClose={() => { game.showPlayers = false }} onRename={handleRename} isClaiming={game.isClaiming} />
 {/if}
 
+<BoomBoxSheet playing={game.isSongPlaying && game.tiles.length > 0 && game.winData === null} bpm={game.songBpm} />
+
 <main class="room-page" class:game-active={game.tiles.length > 0 || game.winData !== null}>
   {#if game.winData !== null}
     <GameOverView
@@ -234,7 +237,7 @@
       effectiveDurationMs={game.effectiveDurationMs}
       playbackPausedAt={game.pausedAt}
     />
-    <BingoCard tiles={game.tiles} nopeIndex={game.nopeIndex} onTileClick={game.handleTileClick} />
+    <BingoCard tiles={game.tiles} nopeIndex={game.nopeIndex} onTileClick={game.handleTileClick} playing={game.isSongPlaying} />
     {#if toastMessage}
       <div class="casual-toast" role="status" aria-live="polite">{toastMessage}</div>
     {/if}
@@ -302,7 +305,6 @@
     align-items: center;
     justify-content: center;
     min-height: 100dvh;
-    background: var(--bg);
     color: var(--fg);
     padding: 16px 8px;
     box-sizing: border-box;

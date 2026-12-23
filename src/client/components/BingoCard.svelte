@@ -1,5 +1,7 @@
 <script lang="ts">
   import type { ClientTile } from '../lib/bingo.ts'
+  import { untrack } from 'svelte'
+  import CornerGhosts from './CornerGhosts.svelte'
   import FreeTileEmblem from './FreeTileEmblem.svelte'
 
   export type BingoCardMode = 'active' | 'gameover-winner' | 'gameover-loser-their' | 'gameover-loser-your'
@@ -10,12 +12,15 @@
     nopeIndex = null,
     mode = 'active',
     playedTrackIds,
+    playing = false,
   }: {
     tiles: ClientTile[]
     onTileClick?: (index: number) => void
     nopeIndex?: number | null
     mode?: BingoCardMode
     playedTrackIds?: Set<string>
+    /** A song is playing right now: lets the corner ghosts out. */
+    playing?: boolean
   } = $props()
 
   const isGameOver = $derived(mode !== 'active')
@@ -33,6 +38,18 @@
       }
     }
     return h >>> 0
+  })
+
+  // Squares marked since the last update ripple outward. A fresh card (new round,
+  // reload with saved marks) has different or no predecessors, so it stays quiet.
+  let ripple = $state<{ id: number; from: number[] } | null>(null)
+  let prevTiles: ClientTile[] = []
+  $effect(() => {
+    const from = tiles.flatMap((t, i) =>
+      t.state === 'marked' && prevTiles[i]?.trackId === t.trackId && prevTiles[i].state === 'unmarked' ? [i] : [],
+    )
+    prevTiles = tiles
+    if (from.length > 0) ripple = { id: untrack(() => ripple?.id ?? 0) + 1, from }
   })
 
   function isDim(tile: ClientTile): boolean {
@@ -55,66 +72,76 @@
   }
 </script>
 
-<div class="bingo-grid" role="grid" aria-label="Bingo card">
-  {#each tiles as tile, i}
-    {#if tile.free}
-      <div
-        class="tile free"
-        class:win-path={showWinPath(tile)}
-        aria-label="Free space"
-        aria-disabled="true"
-      >
-        <div class="tile-content free-content">
-          <FreeTileEmblem seed={emblemSeed} />
+<div class="bingo-card">
+  <div class="bingo-grid" role="grid" aria-label="Bingo card">
+    {#each tiles as tile, i}
+      {#if tile.free}
+        <div
+          class="tile free"
+          class:win-path={showWinPath(tile)}
+          aria-label="Free space"
+          aria-disabled="true"
+        >
+          <div class="tile-content free-content">
+            <FreeTileEmblem seed={emblemSeed} />
+          </div>
         </div>
-      </div>
-    {:else if isGameOver}
-      <div
-        class="tile"
-        class:unmarked={tile.state === 'unmarked'}
-        class:marked={tile.state === 'marked'}
-        class:win-path={showWinPath(tile)}
-        class:gameover-dim={isDim(tile)}
-        class:gameover-dim-their={mode === 'gameover-loser-their' && !tile.winPath}
-        class:missed={isMissed(tile)}
-        role="gridcell"
-        aria-label={`${tile.title} by ${tile.artist}${tile.state === 'marked' ? ' (marked)' : ''}`}
-      >
-        <div class="tile-content">
-          <span class="tile-title">{tile.title}</span>
-          <span class="tile-artist">{tile.artist}</span>
+      {:else if isGameOver}
+        <div
+          class="tile"
+          class:unmarked={tile.state === 'unmarked'}
+          class:marked={tile.state === 'marked'}
+          class:win-path={showWinPath(tile)}
+          class:gameover-dim={isDim(tile)}
+          class:gameover-dim-their={mode === 'gameover-loser-their' && !tile.winPath}
+          class:missed={isMissed(tile)}
+          role="gridcell"
+          aria-label={`${tile.title} by ${tile.artist}${tile.state === 'marked' ? ' (marked)' : ''}`}
+        >
+          <div class="tile-content">
+            <span class="tile-title">{tile.title}</span>
+            <span class="tile-artist">{tile.artist}</span>
+          </div>
         </div>
-      </div>
-    {:else}
-      <button
-        class="tile"
-        class:unmarked={tile.state === 'unmarked'}
-        class:marked={tile.state === 'marked'}
-        class:auto-marked={tile.autoMarked}
-        class:win-path={tile.winPath}
-        class:nope={i === activeNopeIndex}
-        title={tile.title}
-        aria-label={`${tile.title} by ${tile.artist}${tile.state === 'marked' ? ' (marked)' : ''}`}
-        aria-pressed={tile.state === 'marked'}
-        onclick={() => onTileClick?.(i)}
-      >
-        <div class="tile-content">
-          <span class="tile-title">{tile.title}</span>
-          <span class="tile-artist">{tile.artist}</span>
-        </div>
-      </button>
-    {/if}
-  {/each}
+      {:else}
+        <button
+          class="tile"
+          class:unmarked={tile.state === 'unmarked'}
+          class:marked={tile.state === 'marked'}
+          class:auto-marked={tile.autoMarked}
+          class:win-path={tile.winPath}
+          class:nope={i === activeNopeIndex}
+          title={tile.title}
+          aria-label={`${tile.title} by ${tile.artist}${tile.state === 'marked' ? ' (marked)' : ''}`}
+          aria-pressed={tile.state === 'marked'}
+          onclick={() => onTileClick?.(i)}
+        >
+          <div class="tile-content">
+            <span class="tile-title">{tile.title}</span>
+            <span class="tile-artist">{tile.artist}</span>
+          </div>
+        </button>
+      {/if}
+    {/each}
+  </div>
+  {#if !isGameOver}
+    <CornerGhosts {playing} {ripple} />
+  {/if}
 </div>
 
 <style>
-  .bingo-grid {
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    gap: 4px;
+  .bingo-card {
+    --gap: 4px;
+    position: relative;
     width: 100%;
     max-width: 640px;
     margin: 0 auto;
+  }
+
+  .bingo-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: var(--gap);
   }
 
   .tile {
@@ -133,8 +160,9 @@
     box-sizing: border-box;
   }
 
+  /* See-through, so the boom box sheet ripples behind the whole card. */
   .tile.unmarked {
-    background: var(--bg);
+    background: transparent;
     color: var(--fg);
     border: var(--rule-thin) solid var(--rule);
   }
@@ -269,10 +297,7 @@
   }
 
   @media (min-width: 768px) {
-    .bingo-grid {
-      max-width: 640px;
-      gap: 6px;
-    }
+    .bingo-card { --gap: 6px; }
     .tile { padding: 6px; }
     .tile-title {
       font-size: 13px;

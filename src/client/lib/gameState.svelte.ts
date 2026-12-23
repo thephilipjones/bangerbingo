@@ -107,6 +107,7 @@ export function createGameState({
   let playbackStartedAt = $state(0)
   let effectiveDurationMs = $state(0)
   let pausedAt = $state(0)
+  let songTempo = $state<{ trackId: string; bpm: number } | null>(null)
 
   function handleTileClick(index: number) {
     const tile = tiles[index]
@@ -236,6 +237,8 @@ export function createGameState({
       playbackStartedAt = isResume ? Date.now() - (pausedAt - playbackStartedAt) : Date.now()
       pausedAt = 0
       effectiveDurationMs = (data.effectiveDurationMs as number | undefined) ?? 0
+    } else if (data.type === 'song:tempo') {
+      songTempo = { trackId: data.trackId as string, bpm: data.bpm as number }
     } else if (data.type === 'song:pause') {
       pausedAt = Date.now()
     } else if (data.type === 'songs:exhausted') {
@@ -347,6 +350,9 @@ export function createGameState({
     get playbackStartedAt() { return playbackStartedAt },
     get effectiveDurationMs() { return effectiveDurationMs },
     get pausedAt() { return pausedAt },
+    /** The current song's tempo, or null when unknown. */
+    get songBpm() { return songTempo && songTempo.trackId === songHistory[0]?.trackId ? songTempo.bpm : null },
+    get isSongPlaying() { return playbackStartedAt > 0 && pausedAt === 0 },
     clearCatchUpToast() { catchUpToastCount = null },
     handleTileClick,
     handleBingoClick,
