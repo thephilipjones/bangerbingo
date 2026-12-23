@@ -1452,56 +1452,6 @@ describe('Story 14-3: Reconnect replay completeness', () => {
     vi.restoreAllMocks()
     host2.close()
   })
-
-  // Review finding #1: reconnect during /round/claim validation window must NOT
-  // replay round:end. `round.ended` flips true synchronously before body-parse;
-  // pendingClaims sentinel gates the replay.
-  it('reconnect during claim validation window → no round:end replay (pendingClaims guard)', async () => {
-    const { CLAIM_PENDING_SENTINEL } = await import('../ws.ts')
-    seedHost('host_1')
-    createRoom('CLMW', 'host_1')
-
-    const spotifyModule = await import('../music/spotify.ts')
-    vi.spyOn(spotifyModule, 'getPlaylistTracks').mockResolvedValue(
-      Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, title: `S${i}`, artist: `A${i}`, albumArtUrl: '', durationMs: 180_000 }))
-    )
-
-    const { app: honoApp } = await import('../index.ts')
-
-    const host = await connect('/ws?code=CLMW', { cookie: sessionCookie() })
-    await host.next('session:connect')
-
-    await honoApp.request('/api/rooms/CLMW/round', {
-      method: 'POST',
-      headers: { Cookie: sessionCookie(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ playlistId: 'aaaaaaaaaaaaaaaaaaaaaa', clipDuration: 30, titleRevealDelay: 0, hostName: 'Host' }),
-    })
-    await host.next('round:start')
-
-    // Simulate the mid-validation claim state: ended=true, winData absent,
-    // sentinel present (mirrors the state rooms.ts:1087-1088 briefly holds).
-    const rs = roomSockets.get('CLMW')!
-    const round = rs.currentRound!
-    round.ended = true
-    rs.pendingClaims.add(CLAIM_PENDING_SENTINEL)
-
-    await new Promise<void>((resolve) => { host.ws.once('close', () => resolve()); host.close() })
-
-    const host2 = await connect('/ws?code=CLMW', { cookie: sessionCookie() })
-    await host2.next('session:connect')
-    await host2.next('round:start')
-
-    // No round:end should follow round:start while the sentinel is held.
-    const sawRoundEnd = await Promise.race([
-      host2.next('round:end').then(() => true).catch(() => false),
-      new Promise<boolean>((r) => setTimeout(() => r(false), 200)),
-    ])
-    expect(sawRoundEnd).toBe(false)
-
-    vi.restoreAllMocks()
-    rs.pendingClaims.delete(CLAIM_PENDING_SENTINEL)
-    host2.close()
-  })
 })
 
 // ── Casual Mode (Story 8-4) ────────────────────────────────────────────────
@@ -1770,9 +1720,10 @@ describe('square:auto-marked', () => {
 
     // Disconnect Alice and wait for close to propagate.
     alice.close()
-    await delay(50)
     // playerCasualModes still has Alice=true; autoMarkedTileIndices for Alice was cleared.
-    expect(roomSockets.get(code)!.currentRound!.autoMarkedTileIndices.has('Alice')).toBe(false)
+    await vi.waitFor(() => {
+      expect(roomSockets.get(code)!.currentRound!.autoMarkedTileIndices.has('Alice')).toBe(false)
+    })
     expect(roomSockets.get(code)!.playerCasualModes.get('Alice')).toBe(true)
 
     // Reconnect Alice — server should catch-up sweep after round:start.

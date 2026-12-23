@@ -485,8 +485,10 @@ describe('POST /api/rooms/:code/round', () => {
     })
     expect(res.status).toBe(200)
 
-    expect(sent).toHaveLength(1)
-    const msg = JSON.parse(sent[0]) as Record<string, unknown>
+    // The first round also announces the host's name.
+    const starts = sent.filter((m) => !m.includes('host:named'))
+    expect(starts).toHaveLength(1)
+    const msg = JSON.parse(starts[0]) as Record<string, unknown>
     expect(msg.type).toBe('round:start')
     expect(msg.audioPreset).toBe('deadpan')
   })
@@ -563,10 +565,11 @@ describe('POST /api/rooms/:code/round — card generation', () => {
     })
     expect(res.status).toBe(200)
 
-    // Each WS should have received exactly one message
-    const hostMsg = hostWs.getSent()
-    const aliceMsg = aliceWs.getSent()
-    const bobMsg = bobWs.getSent()
+    // Apart from the host's name, each WS should have received exactly one message
+    const dealt = (ws: typeof hostWs) => ws.getSent().filter((m) => m.type !== 'host:named')
+    const hostMsg = dealt(hostWs)
+    const aliceMsg = dealt(aliceWs)
+    const bobMsg = dealt(bobWs)
     expect(hostMsg).toHaveLength(1)
     expect(aliceMsg).toHaveLength(1)
     expect(bobMsg).toHaveLength(1)
@@ -620,8 +623,9 @@ describe('POST /api/rooms/:code/round — card generation', () => {
       body: JSON.stringify(validPayload),
     })
 
-    const hostCard = hostWs.getSent()[0].card as Array<{ free?: boolean }>
-    const aliceCard = aliceWs.getSent()[0].card as Array<{ free?: boolean }>
+    const card = (ws: typeof hostWs) => ws.getSent().find((m) => m.type === 'round:start')!.card as Array<{ free?: boolean }>
+    const hostCard = card(hostWs)
+    const aliceCard = card(aliceWs)
     expect(hostCard[12].free).toBe(true)
     expect(aliceCard[12].free).toBe(true)
   })
@@ -1578,13 +1582,14 @@ describe('Spotify Web API device recovery', () => {
     expect(sent.find((m) => m.type === 'host:sdk-stale')).toBeDefined()
   })
 
-  it('401 — triggers refreshWithRetry and does not attempt transfer or retry', async () => {
+  it('401 — refreshes, and with no new token tells the host without resending', async () => {
     seedHost()
     await seedRoom()
     const roomState = roomSockets.get('ABCD')!
     roomState.activeDeviceId = 'device_xyz'
     seedActiveRound()
-    roomState.host = { readyState: 1, send: vi.fn() } as unknown as WebSocket
+    const hostWs = { readyState: 1, send: vi.fn() }
+    roomState.host = hostWs as unknown as WebSocket
 
     const refreshModule = await import('../refresh.ts')
     const refreshSpy = vi.spyOn(refreshModule, 'refreshWithRetry').mockResolvedValue(undefined)
@@ -1605,7 +1610,12 @@ describe('Spotify Web API device recovery', () => {
     // Three fetches: the drift read plus pause and play. The drift read is a
     // best-effort probe — it swallows its 401 without triggering a refresh — so
     // the refreshes come from pause and play, each returning without retry.
+    await vi.waitFor(() => {
+      expect(collectSent(hostWs)).toContainEqual({ type: 'host:playback-failed', action: 'play' })
+    })
     expect(fetchSpy).toHaveBeenCalledTimes(3)
+    // The defensive pause is best effort, so only the play is reported.
+    expect(collectSent(hostWs).filter((m) => m.type === 'host:playback-failed')).toHaveLength(1)
     expect(String(fetchSpy.mock.calls[0][0])).toBe('https://api.spotify.com/v1/me/player')
   })
 })
@@ -3332,8 +3342,7 @@ describe('Casual Mode — round:start includes allowCasualMode', () => {
       body: JSON.stringify({ ...validPayload, allowCasualMode: true }),
     })
     expect(res.status).toBe(200)
-    const msg = hostWs.getSent()[0]
-    expect(msg.type).toBe('round:start')
+    const msg = hostWs.getSent().find((m) => m.type === 'round:start')!
     expect(msg.allowCasualMode).toBe(true)
   })
 
@@ -3350,8 +3359,7 @@ describe('Casual Mode — round:start includes allowCasualMode', () => {
       body: JSON.stringify(validPayload),
     })
     expect(res.status).toBe(200)
-    const msg = hostWs.getSent()[0]
-    expect(msg.type).toBe('round:start')
+    const msg = hostWs.getSent().find((m) => m.type === 'round:start')!
     expect(msg.allowCasualMode).toBe(false)
   })
 

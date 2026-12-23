@@ -3,7 +3,7 @@ import crypto from 'node:crypto'
 import WebSocket from 'ws'
 import { createRoom, getRoomsByHost, getRoomByCode, getHostById, getPlayedSongs, recordPlayedSongs, deleteRoom, setRoomHostName, deleteActiveRoom, clearHostTokens, type Room, type Host } from './db.ts'
 import { requireAuth, withFreshToken, type AuthEnv } from './auth.ts'
-import { roomSockets, broadcast, destroyRoom, persistRoomState, CLAIM_PENDING_SENTINEL, type RoundConfig, type ClipDuration, type StartOffset, type TitleRevealDelay, type AudioPreset, type RoundState, type RoomState, type SongHistoryEntry } from './ws.ts'
+import { roomSockets, broadcast, destroyRoom, persistRoomState, type RoundConfig, type ClipDuration, type StartOffset, type TitleRevealDelay, type AudioPreset, type RoundState, type RoomState, type SongHistoryEntry } from './ws.ts'
 import { getPlaylistTracks, SpotifyApiError, type Track } from './music/spotify.ts'
 import { lookupTempo } from './music/tempo.ts'
 import { refreshWithRetry } from './refresh.ts'
@@ -43,6 +43,26 @@ function clearRoundTimers(round: RoundState): void {
   clearTimeout(round.timers.reveal)
   round.timers.autoAdvance = undefined
   round.timers.reveal = undefined
+}
+
+// Stops the game's clock. Telling Spotify is the caller's business.
+function pauseRound(roomCode: string, round: RoundState): void {
+  clearRoundTimers(round)
+  if (!round.paused && round.clipStartedAt !== undefined) {
+    round.clipElapsedMs = Math.min(Date.now() - round.clipStartedAt, currentClip(round).durationMs)
+  }
+  round.paused = true
+  broadcast(roomCode, { type: 'song:pause', songIndex: round.currentSongIndex })
+}
+
+// A host has one Spotify account, so only one of their rooms can drive it.
+function yieldOtherRooms(roomState: RoomState): void {
+  for (const [code, other] of roomSockets) {
+    if (other === roomState || other.hostUserId !== roomState.hostUserId) continue
+    other.playbackCommand?.abort()
+    const round = other.currentRound
+    if (round?.active && !round.paused && round.currentSongIndex >= 0) pauseRound(code, round)
+  }
 }
 
 // Story 13-8: unicast transient info toast to the host socket only.
@@ -89,20 +109,24 @@ interface PlaybackCommand {
 }
 
 // Shared Spotify Web API caller for device-scoped PUTs (play, pause).
-// Handles 401 → refresh, 404 → transfer-playback reactivation + single retry, and
-// network failure → short backoff, then telling the host.
+// Handles 401 → refresh and resend, 404 → transfer-playback reactivation + single
+// retry, network failure or 5xx → short backoff, and telling the host when the
+// command is given up on.
 // Spotify drops dormant Web Playback SDK devices from the active-devices list; a
 // transfer-playback PUT /me/player wakes the stored device_id without any client work.
 async function callSpotifyOnDevice(
   roomCode: string,
   roomState: RoomState,
   label: 'play' | 'pause',
-  { signal, buildRequest, retryBuildRequest, bestEffort = false }: PlaybackCommand,
+  command: PlaybackCommand,
 ): Promise<void> {
+  const { signal, bestEffort = false } = command
   const originalDevice = roomState.activeDeviceId
   if (!originalDevice || signal.aborted) return
   const round = roomState.currentRound
   const startedAt = Date.now()
+  let sends = 0
+  const delayedMs = (): number => (sends++ === 0 ? 0 : Date.now() - startedAt)
 
   // A newer command aborts `signal`; these are the endings that issue no command.
   const stillWanted = (): boolean =>
@@ -110,23 +134,27 @@ async function callSpotifyOnDevice(
     && roomSockets.get(roomCode) === roomState
     && (label === 'pause' || (roomState.currentRound === round && round?.active === true))
 
+  const giveUp = (): void => {
+    if (!bestEffort && stillWanted()) sendPlaybackFailed(roomState, label)
+  }
+
   for (let attempt = 0; ; attempt++) {
     // Play follows the host to a device picked mid-retry. Pause stays on the
     // device that was playing when they pressed it.
     const deviceId = label === 'play' ? roomState.activeDeviceId ?? originalDevice : originalDevice
-    const delayedMs = attempt === 0 ? 0 : Date.now() - startedAt
     try {
-      await attemptOnDevice(roomCode, roomState, label, deviceId, delayedMs, signal, buildRequest, retryBuildRequest ?? buildRequest)
+      const outcome = await attemptOnDevice(roomCode, roomState, label, deviceId, delayedMs, stillWanted, command)
+      if (outcome === 'failed') giveUp()
       return
     } catch (err) {
-      // Only a failed fetch throws: HTTP errors are handled in the attempt.
+      // A failed fetch or a 5xx throws: other HTTP errors are handled in the attempt.
       if (!stillWanted()) return
       console.error(`[spotify:${label}] attempt ${attempt + 1} failed`, err)
       if (bestEffort) return
       const delay = PLAYBACK_RETRY_DELAYS_MS[attempt]
       if (delay === undefined || Date.now() - startedAt + delay > PLAYBACK_RETRY_BUDGET_MS) {
         console.error(`[spotify:${label}] code=${roomCode} gave up after ${attempt + 1} attempts`)
-        sendPlaybackFailed(roomState, label)
+        giveUp()
         return
       }
       await new Promise((resolve) => setTimeout(resolve, delay))
@@ -135,73 +163,91 @@ async function callSpotifyOnDevice(
   }
 }
 
+const transferRequest: PlaybackRequestBuilder = (deviceId, token) => ({
+  url: 'https://api.spotify.com/v1/me/player',
+  init: {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ device_ids: [deviceId], play: false }),
+  },
+})
+
 async function attemptOnDevice(
   roomCode: string,
   roomState: RoomState,
   label: 'play' | 'pause',
   deviceId: string,
-  delayedMs: number,
-  signal: AbortSignal,
-  buildRequest: PlaybackRequestBuilder,
-  retryBuildRequest: PlaybackRequestBuilder,
-): Promise<void> {
+  delayedMs: () => number,
+  stillWanted: () => boolean,
+  { signal, buildRequest, retryBuildRequest = buildRequest }: PlaybackCommand,
+): Promise<'done' | 'failed'> {
+  const storedToken = (): string | undefined => getHostById(roomState.hostUserId)?.access_token
   // Read per attempt: the token may have been refreshed while we waited.
-  const accessToken = getHostById(roomState.hostUserId)?.access_token
+  let accessToken = storedToken()
   if (!accessToken) {
     console.warn(`[spotify:${label}] no access_token for host`, roomState.hostUserId)
-    return
+    return 'done'
   }
 
-  const send = (builder: PlaybackRequestBuilder): Promise<Response> => {
-    const { url, init } = builder(deviceId, accessToken, delayedMs)
+  const request = (builder: PlaybackRequestBuilder): Promise<Response> => {
+    const { url, init } = builder(deviceId, accessToken!, delayedMs())
     return spotifyFetch(url, { ...init, signal }, PLAYBACK_TIMEOUT_MS)
+  }
+
+  const send = async (builder: PlaybackRequestBuilder): Promise<Response> => {
+    let res = await request(builder)
+    if (res.status === 401) {
+      console.warn(`[spotify:${label}] 401 — refreshing the token`)
+      await refreshWithRetry(roomState.hostUserId).catch(() => {})
+      const fresh = stillWanted() ? storedToken() : undefined
+      if (fresh && fresh !== accessToken) {
+        accessToken = fresh
+        res = await request(builder)
+      }
+    }
+    if (res.status >= 500) throw new Error(`Spotify answered ${res.status}`)
+    return res
+  }
+
+  const logRefusal = async (what: string, res: Response): Promise<void> => {
+    console.error(`[spotify:${label}] ${what} ${res.status}`, await res.text().catch(() => ''))
   }
 
   let res = await send(buildRequest)
 
-  if (res.status === 401) {
-    const body = await res.text().catch(() => '')
-    console.error(`[spotify:${label}] 401`, body)
-    refreshWithRetry(roomState.hostUserId).catch(() => {})
-    return
-  }
-
   if (res.status === 404) {
     const body = await res.text().catch(() => '')
     console.warn(`[spotify:${label}] 404 — attempting device reactivation`, body)
-    const transferRes = await spotifyFetch('https://api.spotify.com/v1/me/player', {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ device_ids: [deviceId], play: false }),
-      signal,
-    }, PLAYBACK_TIMEOUT_MS)
+    const transferRes = await send(transferRequest)
     if (!transferRes.ok) {
-      const transferBody = await transferRes.text().catch(() => '')
-      console.error(`[spotify:${label}] transfer failed ${transferRes.status}`, transferBody)
-      if (transferRes.status === 404) {
-        // Device is gone for good — drop the pin too so the reinitialised SDK
-        // (or the next pick) is free to take over routing.
-        roomState.activeDeviceId = undefined
-        roomState.deviceExplicit = false
-        broadcast(roomCode, { type: 'host:sdk-stale' })
-      }
-      return
+      await logRefusal('transfer failed', transferRes)
+      if (transferRes.status !== 404) return 'failed'
+      // Device is gone for good — drop the pin too so the reinitialised SDK
+      // (or the next pick) is free to take over routing.
+      roomState.activeDeviceId = undefined
+      roomState.deviceExplicit = false
+      broadcast(roomCode, { type: 'host:sdk-stale' })
+      return 'done'
     }
     res = await send(retryBuildRequest)
-    if (!res.ok) {
-      const retryBody = await res.text().catch(() => '')
-      console.error(`[spotify:${label}] retry ${res.status}`, retryBody)
-    }
-    return
+    if (res.ok) return 'done'
+    await logRefusal('retry', res)
+    // Pausing what is already paused is refused, and nothing is wrong then.
+    return label === 'play' || res.status === 401 || res.status === 404 ? 'failed' : 'done'
   }
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '')
-    console.error(`[spotify:${label}] ${res.status}`, body)
+  if (res.ok) return 'done'
+  await logRefusal('refused', res)
+  if (res.status === 401) return 'failed'
+  if (label === 'pause') return 'done'
+
+  // A resume names no track, and Spotify refuses it if something is already playing.
+  if (retryBuildRequest !== buildRequest && stillWanted()) {
+    res = await send(retryBuildRequest)
+    if (res.ok) return 'done'
+    await logRefusal('retry', res)
   }
+  return 'failed'
 }
 
 const pauseRequest: PlaybackRequestBuilder = (deviceId, token) => ({
@@ -400,6 +446,7 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
 
   const track = round.playlist[songIndex]
 
+  yieldOtherRooms(roomState)
   clearRoundTimers(round)
 
   // P1: only append to history when starting a new song, not when resuming the same one
@@ -504,20 +551,17 @@ function startSong(roomCode: string, roomState: RoomState, songIndex: number): v
     })
   })().catch((err) => console.error('[spotify:play]', err))
 
-  // P4: capture roundNumber so stale timers from a previous round don't fire against a new one
-  const capturedRoundNumber = round.roundNumber
-
   if (!round.currentSongRevealed && round.config.titleRevealDelay && round.config.titleRevealDelay > 0) {
     round.timers.reveal = setTimeout(() => {
-      if (roomState.currentRound?.roundNumber !== capturedRoundNumber) return
-      roomState.currentRound.currentSongRevealed = true
+      if (roomState.currentRound !== round) return
+      round.currentSongRevealed = true
       broadcast(roomCode, { type: 'song:reveal', trackId: track.id, songIndex })
     }, round.config.titleRevealDelay * 1000)
   }
 
   round.clipStartedAt = Date.now() - elapsedMs
   round.timers.autoAdvance = setTimeout(() => {
-    if (roomState.currentRound?.roundNumber !== capturedRoundNumber) return
+    if (roomState.currentRound !== round) return
     advanceToNext(roomCode, roomState)
   }, clip.durationMs - elapsedMs)
 }
@@ -648,6 +692,9 @@ function isValidAudioPreset(v: unknown): v is AudioPreset {
   return typeof v === 'string' && (VALID_AUDIO_PRESETS as string[]).includes(v)
 }
 
+// Rooms with a round being started. A second start would deal over the first.
+const startingRooms = new WeakSet<RoomState>()
+
 // Core round creation — fetches playlist, builds pool, deals cards, writes roomState,
 // broadcasts round:start, persists. Invoked from both the HTTP handler and continuous
 // auto-start (Story 8-3).
@@ -669,6 +716,7 @@ async function startRound(
     }
     throw err
   }
+  if (roomSockets.get(code) !== roomState) return { ok: false, status: 503, message: 'Room session not active' }
 
   const playedIds = getPlayedSongs(code)
   // Story 13-10: first-round-of-session signal.
@@ -696,6 +744,7 @@ async function startRound(
     paused: isFirstRound,
   }
 
+  if (roomState.currentRound) clearRoundTimers(roomState.currentRound)
   roomState.currentRound = {
     roundNumber: config.roundNumber,
     config,
@@ -808,7 +857,10 @@ roomsRouter.post('/rooms/:code/round', requireAuth, async (ctx) => {
         return ctx.json({ message: 'hostName must be 30 characters or fewer' }, 400)
       if (trimmed.length > 0) resolvedName = trimmed
     }
+    if (roomSockets.get(code)?.guests.get(resolvedName)?.readyState === WebSocket.OPEN)
+      return ctx.json({ code: 'name_taken', message: 'A guest is already using that name' }, 409)
     setRoomHostName(code, resolvedName)
+    broadcast(code, { type: 'host:named', hostName: resolvedName })
   }
 
   const roomState = roomSockets.get(code)
@@ -822,13 +874,19 @@ roomsRouter.post('/rooms/:code/round', requireAuth, async (ctx) => {
 
   const roundConfig: RoundConfig = { playlistId, songMix, clipDuration, startOffset, titleRevealDelay, roundNumber, audioPreset, allowCasualMode }
 
-  const freshHost = await withFreshToken(host)
-  if (!freshHost) return ctx.json({ message: 'Spotify authentication degraded — please re-authenticate' }, 503)
+  if (startingRooms.has(roomState)) return ctx.json({ message: 'A round is already starting' }, 409)
+  startingRooms.add(roomState)
+  try {
+    const freshHost = await withFreshToken(host)
+    if (!freshHost) return ctx.json({ message: 'Spotify authentication degraded — please re-authenticate' }, 503)
 
-  const result = await startRound(code, roomState, freshHost, roundConfig)
-  if (!result.ok) return ctx.json({ message: result.message }, result.status as 422 | 502)
+    const result = await startRound(code, roomState, freshHost, roundConfig)
+    if (!result.ok) return ctx.json({ message: result.message }, result.status as 422 | 502 | 503)
 
-  return ctx.json(roundConfig)
+    return ctx.json(roundConfig)
+  } finally {
+    startingRooms.delete(roomState)
+  }
 })
 
 roomsRouter.post('/rooms/:code/round/play', requireAuth, (ctx) => {
@@ -886,12 +944,7 @@ roomsRouter.post('/rooms/:code/round/pause', requireAuth, (ctx) => {
   // P6: cannot pause before the first song has started
   if (round.currentSongIndex === -1) return ctx.json({ message: 'Round not started' }, 400)
 
-  clearRoundTimers(round)
-  if (!round.paused && round.clipStartedAt !== undefined) {
-    round.clipElapsedMs = Math.min(Date.now() - round.clipStartedAt, currentClip(round).durationMs)
-  }
-  round.paused = true
-  broadcast(code, { type: 'song:pause', songIndex: round.currentSongIndex })
+  pauseRound(code, round)
 
   // Fire-and-forget Spotify pause via Web API (AC 6)
   void callSpotifyOnDevice(code, roomState!, 'pause', { signal: beginPlaybackCommand(roomState!), buildRequest: pauseRequest })
@@ -1202,12 +1255,11 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
   }
 
   // Playing a different track than expected → drift-correct via re-issue play.
-  if (spotifyTrackUri !== expectedUri) {
+  // Never in a paused game, where that would start music.
+  if (spotifyTrackUri !== expectedUri && !round.paused) {
     // Re-check the round hasn't ended/advanced while awaiting Spotify — without
     // this guard we could PUT play for a stale track over a game-over screen.
-    const roundStillMatches = roomState.currentRound?.active
-      && roomState.currentRound.roundNumber === round.roundNumber
-      && roomState.currentRound.currentSongIndex === round.currentSongIndex
+    const roundStillMatches = roomState.currentRound === round && round.active
     if (!roundStillMatches) {
       console.log(`[host:resume] code=${code} state=ok device=${device.id} (round advanced mid-resume)`)
       return ctx.json({ state: 'ok', device: spotifyDevice, track: spotifyTrackUri, position: spotifyPositionMs, isPlaying: spotifyIsPlaying })
@@ -1236,7 +1288,7 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
     const spotifyElapsedMs = Math.max(0, spotifyPositionMs - startMs)
 
     if (spotifyElapsedMs >= clipMs) {
-      if (roomState.currentRound?.active && roomState.currentRound.roundNumber === round.roundNumber) {
+      if (roomState.currentRound === round && round.active) {
         void advanceToNext(code, roomState)
       }
       return ctx.json({ state: 'advanced' })
@@ -1246,11 +1298,10 @@ roomsRouter.post('/rooms/:code/host/resume', requireAuth, async (ctx) => {
     const driftMs = Math.abs(spotifyElapsedMs - expectedElapsedMs)
     if (driftMs > POSITION_DRIFT_TOLERANCE_MS) {
       const newRemaining = Math.max(0, clipMs - spotifyElapsedMs)
-      const capturedRoundNumber = round.roundNumber
       clearTimeout(round.timers.autoAdvance)
       round.clipStartedAt = Date.now() - spotifyElapsedMs
       round.timers.autoAdvance = setTimeout(() => {
-        if (roomState.currentRound?.roundNumber !== capturedRoundNumber) return
+        if (roomState.currentRound !== round) return
         advanceToNext(code, roomState)
       }, newRemaining)
       console.log(`[host:resume] code=${code} state=drift-corrected device=${device.id} (timer realigned drift=${driftMs}ms remaining=${newRemaining}ms)`)
@@ -1346,39 +1397,38 @@ roomsRouter.post('/rooms/:code/round/claim', async (ctx) => {
 
   if (!round.active || round.ended) return ctx.json({ message: 'Round already ended' }, 409)
 
-  // Set ended optimistically before any await to close the race window.
-  // Also add a pendingClaims sentinel synchronously — rename handlers check
-  // pendingClaims.size so a player:rename arriving during the body-parse await
-  // can't migrate round.cards out from under the claim.
-  round.ended = true
-  roomState.pendingClaims.add(CLAIM_PENDING_SENTINEL)
-
-  const body = await ctx.req.json().catch(() => null)
-  if (!body || typeof body.playerName !== 'string' || !Array.isArray(body.claimedTileIds) ||
-      !body.claimedTileIds.every((id: unknown) => typeof id === 'string')) {
-    round.ended = false
-    roomState.pendingClaims.delete(CLAIM_PENDING_SENTINEL)
-    return ctx.json({ message: 'Invalid request body' }, 400)
-  }
-
-  const { playerName, claimedTileIds } = body as { playerName: string; claimedTileIds: string[] }
-
-  roomState.pendingClaims.add(playerName)
+  // Renames are refused while this is non-empty, so a claimer's card can't move
+  // under them while the body is still arriving.
+  const claim = crypto.randomUUID()
+  roomState.pendingClaims.add(claim)
   try {
+    const body = await ctx.req.json().catch(() => null)
+    const playerName = typeof body?.playerName === 'string' ? body.playerName.trim() : ''
+    if (!playerName || !Array.isArray(body.claimedTileIds) ||
+        !body.claimedTileIds.every((id: unknown) => typeof id === 'string')) {
+      return ctx.json({ message: 'Invalid request body' }, 400)
+    }
+    const { claimedTileIds } = body as { claimedTileIds: string[] }
+
+    // Someone else may have won, or the round changed, while the body arrived.
+    // No awaits from here to the win being recorded.
+    if (roomState.currentRound !== round || !round.active || round.ended)
+      return ctx.json({ message: 'Round already ended' }, 409)
+
     const cardKey = playerName === room.host_name ? room.host_user_id : playerName
     const card = round.cards.get(cardKey)
-    if (!card) { round.ended = false; return ctx.json({ message: 'Player card not found' }, 422) }
+    if (!card) return ctx.json({ message: 'Player card not found' }, 422)
 
     const effectiveId = (tile: { free?: boolean; trackId: string }) => tile.free ? 'FREE' : tile.trackId
 
     // All claimed IDs must be present on the player's card
     const allOnCard = claimedTileIds.every(id => card.some(t => effectiveId(t) === id))
-    if (!allOnCard) { round.ended = false; return ctx.json({ message: 'Claimed tile not on player card' }, 422) }
+    if (!allOnCard) return ctx.json({ message: 'Claimed tile not on player card' }, 422)
 
     // Non-FREE claimed IDs must all be in song history (i.e. have been played)
     const nonFree = claimedTileIds.filter(id => id !== 'FREE')
     const allPlayed = nonFree.every(id => round.songHistory.some(e => e.trackId === id))
-    if (!allPlayed) { round.ended = false; return ctx.json({ message: 'Claimed tile has not been played' }, 422) }
+    if (!allPlayed) return ctx.json({ message: 'Claimed tile has not been played' }, 422)
 
     // At least one complete WIN_LINE must exist in claimed set
     const claimedSet = new Set(claimedTileIds)
@@ -1390,10 +1440,11 @@ roomsRouter.post('/rooms/:code/round/claim', async (ctx) => {
         break
       }
     }
-    if (!winningTileIds) { round.ended = false; return ctx.json({ message: 'No complete winning line in claimed tiles' }, 422) }
+    if (!winningTileIds) return ctx.json({ message: 'No complete winning line in claimed tiles' }, 422)
 
     clearRoundTimers(round)
     round.active = false
+    round.ended = true
 
     // Story 13-1: persist win details so reconnecting clients can receive a round:win replay.
     // Snapshot songHistory and winnerCard (not live refs) so post-win mutations can't leak into the replay payload.
@@ -1426,8 +1477,7 @@ roomsRouter.post('/rooms/:code/round/claim', async (ctx) => {
 
     return ctx.json({})
   } finally {
-    roomState.pendingClaims.delete(playerName)
-    roomState.pendingClaims.delete(CLAIM_PENDING_SENTINEL)
+    roomState.pendingClaims.delete(claim)
   }
 })
 
@@ -1569,7 +1619,9 @@ roomsRouter.post('/rooms/:code/round/next-round', requireAuth, async (ctx) => {
     return ctx.json({ message: 'No pending round config' }, 409)
   }
 
-  const result = await startContinuousRound(code, roomState)
+  if (startingRooms.has(roomState)) return ctx.json({ message: 'A round is already starting' }, 409)
+  startingRooms.add(roomState)
+  const result = await startContinuousRound(code, roomState).finally(() => startingRooms.delete(roomState))
   if (!result.ok) {
     switch (result.status) {
       case 404: return ctx.json({ message: result.message }, 404)

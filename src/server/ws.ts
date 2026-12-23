@@ -118,17 +118,10 @@ export interface RoomState {
   // Snapshot of names who had casual mode ON before the host revoked it mid-session
   // (allowCasualMode: true → false). Consumed on restore (false → true). Story 9-2.
   priorCasualModes?: Set<string>
-  // Names of guests whose bingo claim is currently in-flight. player:rename rejects
-  // if the claimer's name is in this set to prevent identity change during claim RPC.
-  // CLAIM_PENDING_SENTINEL is added synchronously at /round/claim entry (before the
-  // async body parse) so a rename arriving during the await can't slip past the guard.
+  // Holds an entry for every bingo claim being processed. player:rename is
+  // rejected while it is non-empty, so nobody changes identity mid-claim.
   pendingClaims: Set<string>
 }
-
-// Sentinel entry added to pendingClaims at claim-handler entry, before the body
-// is read. Rename handlers reject whenever pendingClaims is non-empty, so the
-// sentinel keeps the rename guard live across the body-parse await window.
-export const CLAIM_PENDING_SENTINEL = '__claim_pending__'
 
 export const roomSockets = new Map<string, RoomState>()
 
@@ -311,13 +304,6 @@ export function getPlayerList(roomCode: string): string[] {
   return Array.from(room.guests.keys())
 }
 
-export function getHostRoom(userId: string): string | undefined {
-  for (const [code, room] of roomSockets) {
-    if (room.hostUserId === userId) return code
-  }
-  return undefined
-}
-
 function parseCookies(header: string | undefined): Record<string, string> {
   if (!header) return {}
   return Object.fromEntries(
@@ -360,6 +346,19 @@ setInterval(() => {
   }
 }, 60_000).unref()
 
+// ── Reconnect takeover ─────────────────────────────────────────────────────
+
+// The browser tab's ID behind each socket. A secret between that tab and the
+// server: it lets a returning tab replace its own dead connection.
+const socketCids = new WeakMap<WebSocket, string>()
+
+const CID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/
+
+// Final on the client, so two tabs sharing a cid can't keep replacing each other.
+function closeReplaced(ws: WebSocket): void {
+  ws.close(4010, 'replaced')
+}
+
 // ── Connection handler ─────────────────────────────────────────────────────
 
 function handleConnection(ws: WebSocket, req: IncomingMessage): void {
@@ -368,6 +367,9 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
   const url = new URL(req.url ?? '/', 'http://localhost')
   const code = url.searchParams.get('code') ?? ''
   const guestName = url.searchParams.get('name')
+  const rawCid = url.searchParams.get('cid')
+  const cid = rawCid !== null && CID_PATTERN.test(rawCid) ? rawCid : undefined
+  if (cid) socketCids.set(ws, cid)
 
   const cookies = parseCookies(req.headers.cookie)
   const sessionUserId = cookies['session'] ? verifySession(cookies['session']) : null
@@ -424,8 +426,9 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
     }
     const roomState = roomSockets.get(code)!
 
-    // If there is already an active host connection, reject the new one
-    if (roomState.host && roomState.host.readyState === WebSocket.OPEN) {
+    // An open host connection is only replaced by the same tab coming back.
+    const holder = roomState.host?.readyState === WebSocket.OPEN ? roomState.host : undefined
+    if (holder && (!cid || socketCids.get(holder) !== cid)) {
       ws.close(4003, 'not your room')
       return
     }
@@ -434,6 +437,8 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
     roomState.host = ws
     roomState.hostUserId = hostUserId
     roomState.hostHasEverConnected = true
+    // After the slot moves, so the old close handler leaves it alone.
+    if (holder) closeReplaced(holder)
 
     ws.send(JSON.stringify({
       type: 'session:connect',
@@ -464,14 +469,10 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
 
       // Story 13-1: replay round:win or round:end when reconnecting into an ended round.
       // Story 14-3 AC-1: also replay round:end for rounds that ended without a winner.
-      // Skip the no-winner replay while a claim is mid-validation: /round/claim flips
-      // round.ended = true synchronously before its body-parse await, and rolls it back
-      // on validation failure. A reconnect in that window would otherwise send round:end
-      // for a round that's still live.
       if (activeRound.ended) {
         if (activeRound.winData) {
-          ws.send(JSON.stringify({ type: 'round:win', ...activeRound.winData }))
-        } else if (!roomState.pendingClaims.has(CLAIM_PENDING_SENTINEL)) {
+          ws.send(JSON.stringify({ type: 'round:win', ...activeRound.winData, replay: true }))
+        } else {
           ws.send(JSON.stringify({ type: 'round:end' }))
         }
       }
@@ -494,6 +495,8 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
     }
 
     ws.on('message', (data) => {
+      // A replaced socket can still deliver messages until it finishes closing.
+      if (roomSockets.get(code)?.host !== ws) return
       try {
         const msg = JSON.parse(data.toString())
         if (msg.type === 'player:casual-mode-changed') {
@@ -533,8 +536,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
             ws.send(JSON.stringify({ type: 'player:rename-rejected', reason: 'taken' }))
             return
           }
-          // Reject if any claim is in-flight — the sentinel guards the narrow
-          // window between /round/claim entry and body-parse completion.
+          // Reject while any claim is being processed
           if (r.pendingClaims.size > 0) {
             ws.send(JSON.stringify({ type: 'player:rename-rejected', reason: 'claiming' }))
             return
@@ -603,15 +605,24 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
     }
     const roomState = roomSockets.get(code)!
 
-    // Reject if name is taken by a currently-connected guest
+    // Claims under the host's name are checked against the host's card.
+    if (nameRef.current === room.host_name) {
+      ws.close(4009, 'name taken')
+      return
+    }
+
+    // A name held by an open socket is only replaced by the same tab coming back.
     const existing = roomState.guests.get(nameRef.current)
-    if (existing && existing.readyState === WebSocket.OPEN) {
+    const holder = existing?.readyState === WebSocket.OPEN ? existing : undefined
+    if (holder && (!cid || socketCids.get(holder) !== cid)) {
       ws.close(4009, 'name taken')
       return
     }
 
     // Add/overwrite slot (handles reconnect)
     roomState.guests.set(nameRef.current, ws)
+    // After the slot moves, so the old close handler leaves it alone.
+    if (holder) closeReplaced(holder)
 
     ws.send(JSON.stringify({
       type: 'session:connect',
@@ -645,11 +656,10 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
 
       // Story 13-1: replay round:win or round:end when reconnecting into an ended round.
       // Story 14-3 AC-1: also replay round:end for rounds that ended without a winner.
-      // See host branch above for the claim-window rationale behind pendingClaims gate.
       if (round.ended) {
         if (round.winData) {
-          ws.send(JSON.stringify({ type: 'round:win', ...round.winData }))
-        } else if (!roomState.pendingClaims.has(CLAIM_PENDING_SENTINEL)) {
+          ws.send(JSON.stringify({ type: 'round:win', ...round.winData, replay: true }))
+        } else {
           ws.send(JSON.stringify({ type: 'round:end' }))
         }
       }
@@ -667,9 +677,12 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
       }
     }
 
-    broadcast(code, { type: 'player:joined', name: nameRef.current }, ws)
+    // On a takeover nobody saw this player leave.
+    if (!holder) broadcast(code, { type: 'player:joined', name: nameRef.current }, ws)
 
     ws.on('message', (data) => {
+      // A replaced socket can still deliver messages until it finishes closing.
+      if (roomSockets.get(code)?.guests.get(nameRef.current) !== ws) return
       try {
         const msg = JSON.parse(data.toString())
         if (msg.type === 'guest:leave') {
@@ -717,8 +730,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
             ws.send(JSON.stringify({ type: 'player:rename-rejected', reason: 'taken' }))
             return
           }
-          // Reject if any claim is in-flight — the sentinel guards the narrow
-          // window between /round/claim entry and body-parse completion.
+          // Reject while any claim is being processed
           if (r.pendingClaims.size > 0) {
             ws.send(JSON.stringify({ type: 'player:rename-rejected', reason: 'claiming' }))
             return
@@ -782,19 +794,16 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
 // ── auth:degraded wiring ───────────────────────────────────────────────────
 
 authEvents.on('degraded', (userId: string) => {
-  const code = getHostRoom(userId)
-  if (code) {
-    broadcast(code, { type: 'auth:degraded' })
+  for (const [code, room] of roomSockets) {
+    if (room.hostUserId === userId) broadcast(code, { type: 'auth:degraded' })
   }
 })
 
 // ── auth:restored wiring ───────────────────────────────────────────────────
 
 authEvents.on('restored', (userId: string) => {
-  const code = getHostRoom(userId)
-  if (code) {
-    const room = roomSockets.get(code)
-    if (room?.host?.readyState === WebSocket.OPEN) {
+  for (const room of roomSockets.values()) {
+    if (room.hostUserId === userId && room.host?.readyState === WebSocket.OPEN) {
       room.host.send(JSON.stringify({ type: 'auth:restored' }))
     }
   }
@@ -841,8 +850,11 @@ export function setupWebSocketServer(httpServer: ServerType): WebSocketServer {
   }
 
   httpServer.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
-    const url = new URL(req.url ?? '/', 'http://localhost')
-    if (url.pathname !== '/ws') {
+    // A peer can reset at any point; an unheard socket error ends the process.
+    socket.on('error', () => {})
+    let url: URL | undefined
+    try { url = new URL(req.url ?? '/', 'http://localhost') } catch { /* rejected below */ }
+    if (url?.pathname !== '/ws') {
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       socket.destroy()
       return
