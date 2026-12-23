@@ -97,6 +97,7 @@
     name: string
     description: string
     playlistId: string
+    section?: string
     season?: 'christmas'
   }
 
@@ -109,8 +110,17 @@
 
   let presets = $state<Preset[]>([])
   const christmasSeason = isChristmasSeason()
-  const holidayPresets = $derived(christmasSeason ? presets.filter((p) => p.season === 'christmas') : [])
-  const otherPresets = $derived(presets.filter((p) => !holidayPresets.includes(p)))
+  const presetSections = $derived.by(() => {
+    const sections: { title: string; holiday: boolean; presets: Preset[] }[] = []
+    for (const preset of presets) {
+      const holiday = christmasSeason && preset.season === 'christmas'
+      const title = holiday ? 'Holiday Picks' : (preset.section ?? 'Playlists')
+      const section = sections.find((s) => s.title === title)
+      if (section) section.presets.push(preset)
+      else sections.push({ title, holiday, presets: [preset] })
+    }
+    return sections.sort((a, b) => Number(b.holiday) - Number(a.holiday))
+  })
   let presetsLoading = $state(false)
   let presetsError = $state('')
   let spotifyDegraded = $state(false)
@@ -549,24 +559,19 @@
               {/if}
             </div>
           {:else}
-            {#if holidayPresets.length > 0}
-              <section class="holiday-section" aria-labelledby="holiday-heading">
-                <h3 id="holiday-heading" class="holiday-heading">
-                  <TreeEvergreen size={18} weight="fill" aria-hidden="true" />
-                  Holiday Picks
+            {#each presetSections as section, i (section.title)}
+              <section class="preset-section" class:holiday={section.holiday} aria-labelledby="preset-section-{i}">
+                <h3 id="preset-section-{i}" class="section-heading">
+                  {#if section.holiday}<TreeEvergreen size={20} weight="fill" aria-hidden="true" />{/if}
+                  {section.title}
                 </h3>
                 <div class="preset-grid">
-                  {#each holidayPresets as preset (preset.playlistId)}
+                  {#each section.presets as preset (preset.playlistId)}
                     {@render presetCard(preset)}
                   {/each}
                 </div>
               </section>
-            {/if}
-            <div class="preset-grid">
-              {#each otherPresets as preset (preset.playlistId)}
-                {@render presetCard(preset)}
-              {/each}
-            </div>
+            {/each}
           {/if}
         </div>
       </div>
@@ -855,10 +860,11 @@
   }
 
   .playlist-region {
-    min-height: 280px;
-    max-height: 280px;
+    min-height: 320px;
+    max-height: 320px;
     overflow-y: auto;
     padding: 0.25rem;
+    scroll-padding-top: 3rem; /* keeps a focused card clear of the pinned heading */
   }
 
   .status-msg {
@@ -937,28 +943,36 @@
     white-space: nowrap;
   }
 
-  /* Christmas highlight: red and green, only shown in season */
-  .holiday-section {
-    margin-bottom: 1rem;
-    padding: 0.75rem;
-    border: var(--rule-thin) solid var(--rule);
-    border-top: var(--rule-heavy) solid var(--palette-signal);
-    box-shadow: inset 0 var(--rule-thick) 0 var(--ok);
-  }
+  .preset-section + .preset-section { margin-top: 1.5rem; }
 
-  .holiday-heading {
+  /* Pinned while its section scrolls by, so the host can tell where they are */
+  .section-heading {
+    position: sticky;
+    top: -0.25rem; /* cancels the region's padding, so no card shows above it */
+    z-index: 1;
     display: flex;
     align-items: center;
     gap: 0.4rem;
-    margin: 0.15rem 0 0.6rem;
-    font-size: 0.95rem;
+    margin: 0 0 0.75rem;
+    padding: 0.5rem 0 0.4rem;
+    background: var(--bg);
+    border-bottom: var(--rule-thick) solid var(--rule);
+    font-family: var(--font-display);
+    font-size: 1.15rem;
     font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: var(--track-display);
   }
-  .holiday-heading :global(svg) { color: var(--ok); }
 
-  .holiday-section .preset-card { border-left: var(--rule-heavy) solid var(--ok); }
-  .holiday-section .preset-card:nth-child(even) { border-left-color: var(--palette-signal); }
-  .holiday-section .preset-card:first-child { grid-column: 1 / -1; }
+  /* Christmas: red and green, only shown in season */
+  .holiday .section-heading {
+    border-bottom-color: var(--palette-signal);
+    box-shadow: 0 var(--rule-thick) 0 var(--ok);
+  }
+  .holiday .section-heading :global(svg) { color: var(--ok); }
+  .holiday .preset-card { border-left: var(--rule-heavy) solid var(--ok); }
+  .holiday .preset-card:nth-child(even) { border-left-color: var(--palette-signal); }
+  .holiday .preset-card:first-child { grid-column: 1 / -1; }
 
   /* Search input */
   .search-input {

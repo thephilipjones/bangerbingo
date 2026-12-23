@@ -198,10 +198,12 @@ describe('RoundConfigOverlay (DOM)', () => {
     expect('hostName' in payload2).toBe(false)
   })
 
-  describe('holiday picks', () => {
+  describe('preset sections', () => {
     const mixed = [
-      { name: '80s Pop', description: '', playlistId: 'pl_80s' },
-      { name: 'Christmas Hits', description: '', playlistId: 'pl_xmas', season: 'christmas' },
+      { name: 'Karaoke', description: '', playlistId: 'pl_kar', section: 'Crowd-Pleasers' },
+      { name: '80s Pop', description: '', playlistId: 'pl_80s', section: 'Decades' },
+      { name: '70s Pop', description: '', playlistId: 'pl_70s', section: 'Decades' },
+      { name: 'Christmas Hits', description: '', playlistId: 'pl_xmas', section: 'Christmas', season: 'christmas' },
     ]
     async function renderOn(date: Date) {
       vi.useFakeTimers({ now: date, toFake: ['Date'] })
@@ -209,18 +211,27 @@ describe('RoundConfigOverlay (DOM)', () => {
       const { default: RoundConfigOverlay } = await import('../components/RoundConfigOverlay.svelte')
       const view = render(RoundConfigOverlay, { code: 'ABCD', initialHostName: 'Sarah', onClose: vi.fn(), onStarted: vi.fn() })
       await view.findByText('Christmas Hits')
-      return [...view.container.querySelectorAll('.preset-name')].map((el) => el.textContent)
+      return [...view.container.querySelectorAll('.preset-section')].map((el) => [
+        el.querySelector('h3')!.textContent!.trim(),
+        ...[...el.querySelectorAll('.preset-name')].map((name) => name.textContent),
+      ])
     }
     afterEach(() => { vi.useRealTimers() })
 
     it('leads with the Christmas presets in season, without repeating them below', async () => {
-      expect(await renderOn(new Date(2026, 11, 22))).toEqual(['Christmas Hits', '80s Pop'])
-      expect(document.body.textContent).toContain('Holiday Picks')
+      expect(await renderOn(new Date(2026, 11, 22))).toEqual([
+        ['Holiday Picks', 'Christmas Hits'],
+        ['Crowd-Pleasers', 'Karaoke'],
+        ['Decades', '80s Pop', '70s Pop'],
+      ])
     })
 
     it('returns them to their usual place after December 27', async () => {
-      expect(await renderOn(new Date(2026, 11, 28))).toEqual(['80s Pop', 'Christmas Hits'])
-      expect(document.body.textContent).not.toContain('Holiday Picks')
+      expect(await renderOn(new Date(2026, 11, 28))).toEqual([
+        ['Crowd-Pleasers', 'Karaoke'],
+        ['Decades', '80s Pop', '70s Pop'],
+        ['Christmas', 'Christmas Hits'],
+      ])
     })
   })
 

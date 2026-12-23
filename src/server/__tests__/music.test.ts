@@ -56,12 +56,13 @@ describe('GET /api/music/presets', () => {
       headers: { Cookie: sessionCookie() },
     })
     expect(res.status).toBe(200)
-    const presets = await res.json() as Array<{ name: string; description: string; playlistId: string }>
+    const presets = await res.json() as Array<{ name: string; description: string; playlistId: string; section: string }>
     expect(presets.length).toBeGreaterThanOrEqual(6)
     for (const preset of presets) {
       expect(typeof preset.name).toBe('string')
       expect(typeof preset.description).toBe('string')
       expect(typeof preset.playlistId).toBe('string')
+      expect(typeof preset.section).toBe('string')
     }
   })
 })
