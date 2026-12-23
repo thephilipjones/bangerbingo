@@ -159,4 +159,48 @@ describe('GameOverView', () => {
     })
     expect(getByRole('alert').textContent).toContain("Couldn't start next round")
   })
+
+  describe('suggestions', () => {
+    const pick = (playerName: string, name: string) => ({ playerName, name, playlistId: name, description: '' })
+    const host = { ...baseProps, role: 'host' as const, selfName: null, playlist: { id: '80s', name: '80s Pop Hits' } }
+
+    it('offers the host up to three others, most wanted first, and names the current playlist', async () => {
+      const { default: GameOverView } = await import('../components/GameOverView.svelte')
+      const onPlaySuggestion = vi.fn()
+      const { container, getByRole, getByText } = render(GameOverView, {
+        ...host, onPlaySuggestion,
+        suggestions: [pick('A', '80s'), pick('B', 'Rock'), pick('C', 'Disco'), pick('D', 'Disco'), pick('E', 'Pop'), pick('F', 'Soul')],
+      })
+      expect([...container.querySelectorAll('.preset-name')].map((e) => e.textContent)).toEqual(['Disco', 'Rock', 'Pop'])
+      expect(getByText('More 80s Pop Hits')).toBeTruthy()
+      await fireEvent.click(getByRole('button', { name: /Rock/ }))
+      expect(onPlaySuggestion).toHaveBeenCalledWith('Rock')
+    })
+
+    it('ignores a tap that lands just as a new pick moves the buttons', async () => {
+      const { default: GameOverView } = await import('../components/GameOverView.svelte')
+      const now = vi.spyOn(performance, 'now').mockReturnValue(10_000)
+      const onLetItRide = vi.fn()
+      const { getByRole, rerender } = render(GameOverView, { ...host, onLetItRide })
+      await rerender({ suggestions: [pick('B', 'Rock')] })
+      now.mockReturnValue(10_200)
+      await fireEvent.click(getByRole('button', { name: /let it ride/i }))
+      expect(onLetItRide).not.toHaveBeenCalled()
+      now.mockReturnValue(10_700)
+      await fireEvent.click(getByRole('button', { name: /let it ride/i }))
+      expect(onLetItRide).toHaveBeenCalledOnce()
+      now.mockRestore()
+    })
+
+    it('lets a guest suggest or change their pick', async () => {
+      const { default: GameOverView } = await import('../components/GameOverView.svelte')
+      const onSuggest = vi.fn()
+      const { getByRole, rerender, getByText } = render(GameOverView, { ...baseProps, role: 'guest', selfName: 'Bob', onSuggest })
+      await fireEvent.click(getByRole('button', { name: 'Suggest a Playlist' }))
+      expect(onSuggest).toHaveBeenCalledOnce()
+      await rerender({ suggestions: [pick('Bob', 'Rock')] })
+      expect(getByRole('button', { name: 'Change My Pick' })).toBeTruthy()
+      expect(getByText('Rock')).toBeTruthy()
+    })
+  })
 })

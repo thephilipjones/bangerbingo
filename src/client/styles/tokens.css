@@ -13,6 +13,17 @@
   --palette-danger: #8B1E1E;
   --palette-ok: #2F6F3E;
 
+  /* Player circles. All carry white initials; none is close to the signal red. */
+  --avatar-0: #1F5FA8;
+  --avatar-1: #7A3E9D;
+  --avatar-2: #2F6F3E;
+  --avatar-3: #A34E00;
+  --avatar-4: #0B6E75;
+  --avatar-5: #8A2F62;
+  --avatar-6: #4A4FA3;
+  --avatar-7: #6B5A1E;
+  --avatar-fg: #FFFFFF;
+
   /* Type scale */
   --fs-display-lg: 120px;
   --fs-display: 96px;

@@ -71,6 +71,7 @@ export type SongMix = 'top' | 'whole'
 
 export interface StartRoundPayload {
   playlistId: string
+  playlistName?: string
   songMix?: SongMix
   clipDuration: number | 'full'
   startOffset?: StartOffset
@@ -104,11 +105,12 @@ export async function startRound(code: string, payload: StartRoundPayload): Prom
   return res.json()
 }
 
-export async function postStartNextRound(code: string): Promise<Response> {
+// Same settings as the last round. Without a playlistId, the same playlist too.
+export async function postStartNextRound(code: string, playlistId?: string): Promise<Response> {
   return fetch(`/api/rooms/${code}/round/next-round`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
+    body: JSON.stringify({ playlistId }),
   })
 }
 

@@ -10,6 +10,10 @@ import type { Track } from './music/spotify.ts'
 import { generateCard, type Tile } from './game/cards.ts'
 import { LEGACY_START_OFFSET, type ClipWindow } from './game/clip.ts'
 import type { SongMix } from './game/songMix.ts'
+import {
+  clearSuggestion, expireSuggestionIfGone, lookUpSuggestion, presetSuggestion, renameSuggestion, setSuggestion, suggestionsMessage,
+  type PlaylistSuggestion,
+} from './suggestions.ts'
 import { startHeartbeat, stopHeartbeat, recordPong } from './heartbeat.ts'
 
 // ── Round config types ─────────────────────────────────────────────────────
@@ -21,6 +25,7 @@ export type AudioPreset = 'hype' | 'deadpan' | 'minimal'
 
 export interface RoundConfig {
   playlistId: string
+  playlistName?: string // absent when we never learned it
   songMix?: SongMix // absent = decided from the playlist's order
   clipDuration: ClipDuration
   startOffset: StartOffset
@@ -121,6 +126,8 @@ export interface RoomState {
   // Snapshot of names who had casual mode ON before the host revoked it mid-session
   // (allowCasualMode: true → false). Consumed on restore (false → true). Story 9-2.
   priorCasualModes?: Set<string>
+  // Player name → the playlist they'd like next, oldest pick first.
+  suggestions?: Map<string, PlaylistSuggestion>
   // Holds an entry for every bingo claim being processed. player:rename is
   // rejected while it is non-empty, so nobody changes identity mid-claim.
   pendingClaims: Set<string>
@@ -149,6 +156,7 @@ export function persistRoomState(code: string): void {
     playerCasualModes: Object.fromEntries(
       Array.from(room.playerCasualModes.entries()).filter(([, v]) => v).map(([k]) => [k, true]),
     ),
+    suggestions: Array.from(room.suggestions ?? []),
     currentRound: round ? {
       roundNumber: round.roundNumber,
       config: round.config,
@@ -205,6 +213,7 @@ export function rehydrateRooms(): void {
       sessionStats: emptySessionStats(),
       playerCasualModes: restoredCasualModes,
       pendingClaims: new Set(),
+      suggestions: new Map(Array.isArray(snap.suggestions) ? snap.suggestions : []),
       currentRound: snap.currentRound ? (() => {
         // Drop pre-9-3 winnerName from persisted snapshots — field removed from RoundState.
         const { winnerName: _winnerName, ...snapRound } = snap.currentRound
@@ -235,6 +244,7 @@ export function rehydrateRooms(): void {
     }
 
     roomSockets.set(row.room_code, roomState)
+    for (const name of roomState.suggestions!.keys()) expireSuggestionIfGone(row.room_code, roomState, name)
   }
 }
 
@@ -453,6 +463,8 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
       lastRoundWinner: roomState.sessionStats.lastRoundWinner,
       casualModeNames: Array.from(roomState.playerCasualModes.entries()).filter(([, v]) => v).map(([k]) => k),
     }))
+    // Clients treat session:connect as "no suggestions" until told otherwise.
+    if (roomState.suggestions?.size) ws.send(JSON.stringify(suggestionsMessage(roomState)))
 
     // Send round:start if there is an active or just-ended round (needed for HostRoomPage
     // initial load and for Game Over screen replay on reconnect — Story 13-1).
@@ -638,6 +650,8 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
       lastRoundWinner: roomState.sessionStats.lastRoundWinner,
       casualModeNames: Array.from(roomState.playerCasualModes.entries()).filter(([, v]) => v).map(([k]) => k),
     }))
+    // Clients treat session:connect as "no suggestions" until told otherwise.
+    if (roomState.suggestions?.size) ws.send(JSON.stringify(suggestionsMessage(roomState)))
 
     // If a round is active or just ended, resend round:start — reuse existing card if reconnecting.
     // Story 13-1: also replay for ended rounds so the Game Over screen is restored — but
@@ -685,16 +699,40 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
     // On a takeover nobody saw this player leave.
     if (!holder) broadcast(code, { type: 'player:joined', name: nameRef.current }, ws)
 
+    // Bumped on every pick, so a slow link lookup can't overwrite a later choice.
+    let suggestionSeq = 0
+
     ws.on('message', (data) => {
       // A replaced socket can still deliver messages until it finishes closing.
       if (roomSockets.get(code)?.guests.get(nameRef.current) !== ws) return
       try {
         const msg = JSON.parse(data.toString())
-        if (msg.type === 'guest:leave') {
+        if (msg.type === 'suggestion:set') {
+          const { playlistId } = msg
+          const r = roomSockets.get(code)
+          if (!r || r.guests.get(nameRef.current) !== ws) return
+          if (typeof playlistId !== 'string' || !/^[A-Za-z0-9]{22}$/.test(playlistId)) return
+          const seq = ++suggestionSeq
+          const preset = presetSuggestion(playlistId)
+          if (preset) {
+            setSuggestion(code, r, nameRef.current, preset)
+            return
+          }
+          void lookUpSuggestion(r, playlistId).then((result) => {
+            if (seq !== suggestionSeq || roomSockets.get(code) !== r || r.guests.get(nameRef.current) !== ws) return
+            if ('suggestion' in result) setSuggestion(code, r, nameRef.current, result.suggestion)
+            else ws.send(JSON.stringify({ type: 'suggestion:rejected', message: result.error }))
+          })
+        } else if (msg.type === 'suggestion:clear') {
+          suggestionSeq++
+          const r = roomSockets.get(code)
+          if (r?.guests.get(nameRef.current) === ws) clearSuggestion(code, r, nameRef.current)
+        } else if (msg.type === 'guest:leave') {
           const r = roomSockets.get(code)
           if (r && r.guests.get(nameRef.current) === ws) {
             r.guests.delete(nameRef.current)
             broadcast(code, { type: 'player:left', name: nameRef.current })
+            clearSuggestion(code, r, nameRef.current)
           }
         } else if (msg.type === 'player:casual-mode-changed') {
           if (typeof msg.enabled !== 'boolean') return
@@ -776,6 +814,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
           }
           nameRef.current = newName
           broadcast(code, { type: 'player:renamed', oldName, newName })
+          renameSuggestion(code, r, oldName, newName)
           persistRoomState(code)
         }
       } catch { /* ignore malformed */ }
@@ -791,6 +830,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage): void {
         // Do NOT clear r.playerCasualModes — the ☕ indicator persists across reconnects.
         r.currentRound?.autoMarkedTileIndices.delete(nameRef.current)
         broadcast(code, { type: 'player:left', name: nameRef.current })
+        expireSuggestionIfGone(code, r, nameRef.current)
       }
     })
   }

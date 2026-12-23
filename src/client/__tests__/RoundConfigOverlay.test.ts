@@ -235,6 +235,20 @@ describe('RoundConfigOverlay (DOM)', () => {
     })
   })
 
+  it('lists player suggestions first and starts one by name', async () => {
+    const { default: RoundConfigOverlay } = await import('../components/RoundConfigOverlay.svelte')
+    const api = await import('../lib/api.ts')
+    const { container, findByText, getByRole } = render(RoundConfigOverlay, {
+      code: 'ABCD', initialHostName: 'Sarah', onClose: vi.fn(), onStarted: vi.fn(),
+      suggestions: [{ playerName: 'Jo', playlistId: 'pl_jo', name: 'Road Trip', description: '84 songs' }],
+    })
+    await findByText('80s Pop')
+    expect([...container.querySelectorAll('h3')].map((h) => h.textContent!.trim()).slice(0, 2)).toEqual(['Suggested by players', 'Playlists'])
+    await fireEvent.click(getByRole('button', { name: /Road Trip/ }))
+    await fireEvent.click(getByRole('button', { name: /Start Round/i }))
+    expect(vi.mocked(api.startRound).mock.calls[0][1]).toMatchObject({ playlistId: 'pl_jo', playlistName: 'Road Trip' })
+  })
+
   it('(iv) URL paste auto-selects the playlist and shows synthetic result', async () => {
     const VALID_ID = '37i9dQZF1DXcBWIGoYBM5M'
     // Story 14-2 changed this endpoint to answer with playlist metadata rather

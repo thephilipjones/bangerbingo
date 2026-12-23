@@ -10,6 +10,8 @@ import { refreshWithRetry } from './refresh.ts'
 import { spotifyFetch } from './spotifyFetch.ts'
 import { generateCards, shuffle, type Tile } from './game/cards.ts'
 import { chooseNextSong, pickRoundSongs, suggestSongMix, type SongMix } from './game/songMix.ts'
+import { clearPlayedSuggestions, knownPlaylistName } from './suggestions.ts'
+import { PRESETS } from './music/presets.ts'
 import { clipWindow, playableMs, DEFAULT_START_OFFSET, type ClipWindow } from './game/clip.ts'
 
 // ── Win detection ─────────────────────────────────────────────────────────
@@ -795,6 +797,12 @@ roomsRouter.delete('/rooms/:code', requireAuth, (ctx) => {
   return ctx.body(null, 204)
 })
 
+// The preset list for guests choosing a suggestion. They have no login, so the room is the key.
+roomsRouter.get('/rooms/:code/presets', (ctx) => {
+  if (!getRoomByCode(ctx.req.param('code'))) return ctx.json({ message: 'Room not found' }, 404)
+  return ctx.json(PRESETS)
+})
+
 // ── Round config ───────────────────────────────────────────────────────────
 
 const VALID_CLIP_DURATIONS: ClipDuration[] = [20, 30, 45, 60, 'full']
@@ -858,6 +866,8 @@ async function startRound(
   const roundStartPayload = {
     type: 'round:start',
     roundNumber: config.roundNumber,
+    playlistId: config.playlistId,
+    playlistName: config.playlistName,
     playlist: pool,
     clipDuration: config.clipDuration,
     startOffset: config.startOffset,
@@ -883,6 +893,7 @@ async function startRound(
     autoMarkedTileIndices: new Map(),
   }
   roomState.pendingRound = config
+  clearPlayedSuggestions(code, roomState, config.playlistId)
 
   if (roomState.host?.readyState === WebSocket.OPEN) {
     const hostCard = cards.get(hostKey) ?? []
@@ -902,12 +913,14 @@ async function startRound(
   return { ok: true }
 }
 
-// Build next-round config from pendingRound and delegate to startRound.
-// Sole caller: /round/next-round ("Let It Ride"). Failures surface via the
+// Build next-round config from pendingRound and delegate to startRound. A playlistId
+// swaps the music and keeps every other setting.
+// Sole caller: /round/next-round ("Let It Ride", or a player's suggestion). Failures surface via the
 // HTTP response — the host stays on the Game Over screen with a transient error.
 async function startContinuousRound(
   code: string,
   roomState: RoomState,
+  playlistId?: string,
 ): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
   const host = getHostById(roomState.hostUserId)
   if (!host) return { ok: false, status: 500, message: 'Host account not found' }
@@ -922,9 +935,11 @@ async function startContinuousRound(
   if (!base) return { ok: false, status: 409, message: 'No pending round config' }
 
   const nextRoundNumber = (roomState.currentRound?.roundNumber ?? base.roundNumber) + 1
+  const music = playlistId === undefined || playlistId === base.playlistId
+    ? { playlistId: base.playlistId, playlistName: base.playlistName, songMix: base.songMix }
+    : { playlistId, playlistName: knownPlaylistName(roomState, playlistId) }
   const config: RoundConfig = {
-    playlistId: base.playlistId,
-    songMix: base.songMix,
+    ...music,
     clipDuration: base.clipDuration,
     startOffset: base.startOffset,
     titleRevealDelay: base.titleRevealDelay,
@@ -995,7 +1010,10 @@ roomsRouter.post('/rooms/:code/round', requireAuth, async (ctx) => {
       ? roomState.pendingRound.roundNumber + 1
       : 1
 
-  const roundConfig: RoundConfig = { playlistId, songMix, clipDuration, startOffset, titleRevealDelay, roundNumber, audioPreset, allowCasualMode }
+  const playlistName = knownPlaylistName(roomState, playlistId)
+    ?? (typeof body.playlistName === 'string' ? body.playlistName.trim().slice(0, 200) || undefined : undefined)
+
+  const roundConfig: RoundConfig = { playlistId, playlistName, songMix, clipDuration, startOffset, titleRevealDelay, roundNumber, audioPreset, allowCasualMode }
 
   if (startingRooms.has(roomState)) return ctx.json({ message: 'A round is already starting' }, 409)
   startingRooms.add(roomState)
@@ -1754,9 +1772,14 @@ roomsRouter.post('/rooms/:code/round/next-round', requireAuth, async (ctx) => {
     return ctx.json({ message: 'No pending round config' }, 409)
   }
 
+  const body = await ctx.req.json().catch(() => null) as { playlistId?: unknown } | null
+  const playlistId = body?.playlistId
+  if (playlistId !== undefined && (typeof playlistId !== 'string' || !/^[A-Za-z0-9]{20,30}$/.test(playlistId)))
+    return ctx.json({ message: 'Invalid playlist ID' }, 400)
+
   if (startingRooms.has(roomState)) return ctx.json({ message: 'A round is already starting' }, 409)
   startingRooms.add(roomState)
-  const result = await startContinuousRound(code, roomState).finally(() => startingRooms.delete(roomState))
+  const result = await startContinuousRound(code, roomState, playlistId).finally(() => startingRooms.delete(roomState))
   if (!result.ok) {
     switch (result.status) {
       case 404: return ctx.json({ message: result.message }, 404)

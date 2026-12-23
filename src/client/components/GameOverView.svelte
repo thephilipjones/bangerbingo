@@ -1,6 +1,9 @@
 <script lang="ts">
   import BingoCard from './BingoCard.svelte'
   import GameHeader from './GameHeader.svelte'
+  import PlaylistCard from './PlaylistCard.svelte'
+  import SuggestButton from './SuggestButton.svelte'
+  import { rankSuggestions, type Suggestion } from '../lib/suggestions.ts'
   import type { AudioPreset } from '../lib/api.ts'
   import type { ClientTile, Tile } from '../lib/bingo.ts'
   import { initTiles, applyWinPath } from '../lib/bingo.ts'
@@ -23,6 +26,11 @@
     onLetItRide,
     onChangeItUp,
     nextRoundError = null,
+    playlist = null,
+    suggestions = [],
+    starting = false,
+    onPlaySuggestion,
+    onSuggest,
   }: {
     role: 'host' | 'guest'
     selfName: string | null
@@ -40,6 +48,13 @@
     onLetItRide?: () => void
     onChangeItUp?: () => void
     nextRoundError?: string | null
+    /** What the finished round was drawn from */
+    playlist?: { id: string; name: string | null } | null
+    suggestions?: Suggestion[]
+    /** The next round is on its way */
+    starting?: boolean
+    onPlaySuggestion?: (playlistId: string) => void
+    onSuggest?: () => void
   } = $props()
 
   const isWinner = $derived(role === 'guest' && selfName !== null && selfName === winData.winnerName)
@@ -47,6 +62,27 @@
   const effectivePreset = $derived<AudioPreset>(
     audioPreset === 'hype' || audioPreset === 'deadpan' ? audioPreset : 'minimal'
   )
+
+  // Let It Ride covers the current playlist. More than three would push it off a phone screen.
+  const MAX_SUGGESTIONS = 3
+  const upNext = $derived(
+    role === 'host' ? rankSuggestions(suggestions).filter((s) => s.playlistId !== playlist?.id).slice(0, MAX_SUGGESTIONS) : [],
+  )
+  const myPick = $derived(suggestions.find((s) => s.playerName === selfName)?.name ?? null)
+
+  // One tap here starts a round, and a new pick can move these buttons under the
+  // host's thumb. Ignore taps that land just after they move.
+  const SETTLE_MS = 600
+  const layout = $derived(upNext.map((s) => s.playlistId).join())
+  let movedAt = -Infinity
+  let lastLayout: string | null = null
+  $effect.pre(() => {
+    if (lastLayout !== null && layout !== lastLayout) movedAt = performance.now()
+    lastLayout = layout
+  })
+  function whenSettled(action: () => void) {
+    if (!starting && performance.now() - movedAt >= SETTLE_MS) action()
+  }
 
   let loserView = $state<'their' | 'your'>('their')
 
@@ -128,9 +164,30 @@
 
     <div class="cta-area">
       {#if role === 'host'}
-        <button class="btn-primary" onclick={() => onLetItRide?.()}>Let It Ride</button>
-        <button class="btn-secondary" onclick={() => onChangeItUp?.()}>Change It Up</button>
+        {#if upNext.length > 0}
+          <section class="up-next" aria-labelledby="up-next-heading">
+            <h2 id="up-next-heading">Up next?</h2>
+            {#each upNext as s (s.playlistId)}
+              <PlaylistCard
+                name={s.name}
+                description={s.description}
+                players={s.players}
+                disabled={starting}
+                onclick={() => whenSettled(() => onPlaySuggestion?.(s.playlistId))}
+              />
+            {/each}
+          </section>
+        {/if}
+        <button class="btn-primary" disabled={starting} onclick={() => whenSettled(() => onLetItRide?.())}>
+          Let It Ride
+          {#if playlist?.name}<span class="btn-detail">More {playlist.name}</span>{/if}
+        </button>
+        <button class="btn-secondary" disabled={starting} onclick={() => whenSettled(() => onChangeItUp?.())}>
+          Change It Up
+          <span class="btn-detail">See all playlists</span>
+        </button>
       {:else}
+        {#if onSuggest}<SuggestButton {myPick} onclick={onSuggest} />{/if}
         <p class="status-line">Waiting for the host to start the next round.</p>
       {/if}
 
@@ -255,6 +312,34 @@
     align-items: center;
     gap: 8px;
     width: 100%;
+  }
+
+  .up-next {
+    display: flex;
+    flex-direction: column;
+    gap: 1.1rem;
+    width: 100%;
+    max-width: 24rem;
+    margin-bottom: 1.5rem;
+  }
+  .up-next h2 {
+    margin: 0;
+    padding-bottom: 0.3rem;
+    border-bottom: var(--rule-thick) solid var(--rule);
+    font-family: var(--font-display);
+    font-size: 1.15rem;
+    font-weight: 700;
+    letter-spacing: var(--track-display);
+  }
+
+  .btn-primary, .btn-secondary { width: 100%; max-width: 24rem; }
+  .btn-primary:disabled, .btn-secondary:disabled { opacity: 0.6; cursor: default; }
+  .btn-detail {
+    display: block;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: 0;
+    text-transform: none;
   }
 
   .btn-primary {

@@ -7,6 +7,7 @@
   import GuestWaitingRoom from '../components/GuestWaitingRoom.svelte'
   import GameHeader from '../components/GameHeader.svelte'
   import PlayersOverlay from '../components/PlayersOverlay.svelte'
+  import SuggestOverlay from '../components/SuggestOverlay.svelte'
   import InfoTooltip from '../components/InfoTooltip.svelte'
   import { cardFingerprint } from '../lib/bingo.ts'
   import type { Tile } from '../lib/bingo.ts'
@@ -54,6 +55,10 @@
   }
 
   let casualModeOn = $state(untrack(() => initialCasualModeNames.includes(currentName)))
+
+  // Between rounds only; during one, people have a card to watch.
+  let showSuggest = $state(false)
+  let linkError = $state<{ message: string } | null>(null)
 
   function handleCasualToggle() {
     const next = !casualModeOn
@@ -140,7 +145,10 @@
       // Roll back the optimistic localStorage write in handleRename() so a
       // reload after a rejected rename doesn't re-join under the refused name.
       setStoredGuestName(currentName)
+    } else if (data.type === 'suggestion:rejected') {
+      linkError = { message: data.message as string }
     } else if (data.type === 'round:start') {
+      showSuggest = false
       clearTimeout(toastTimer)
       toastMessage = null
     } else if (data.type === 'round:end') {
@@ -205,12 +213,26 @@
   <PlayersOverlay players={game.players} hostName={currentHostName} selfName={currentName} winsByName={game.winsByName} lastRoundWinner={game.lastRoundWinner} showStats={game.showStats} casualModeNames={game.casualModePlayers} onClose={() => { game.showPlayers = false }} onRename={handleRename} isClaiming={game.isClaiming} />
 {/if}
 
+{#if showSuggest}
+  <SuggestOverlay
+    {code}
+    selfName={currentName}
+    suggestions={game.suggestions}
+    {linkError}
+    onSuggest={(playlistId) => wsClient?.send({ type: 'suggestion:set', playlistId })}
+    onClear={() => wsClient?.send({ type: 'suggestion:clear' })}
+    onClose={() => { showSuggest = false }}
+  />
+{/if}
+
 <BoomBoxSheet playing={game.isSongPlaying && game.tiles.length > 0 && game.winData === null} bpm={game.songBpm} />
 
 <main class="room-page" class:game-active={game.tiles.length > 0 || game.winData !== null}>
   {#if game.winData !== null}
     <GameOverView
       role="guest"
+      suggestions={game.suggestions}
+      onSuggest={() => { showSuggest = true }}
       selfName={currentName}
       winData={game.winData}
       audioPreset={game.audioPreset}
@@ -254,7 +276,7 @@
       </div>
     {/if}
   {:else}
-    <GuestWaitingRoom {code} selfName={currentName} hostName={currentHostName} players={game.players} winsByName={game.winsByName} lastRoundWinner={game.lastRoundWinner} showStats={game.showStats} {onLeave} allowCasualMode={game.allowCasualMode} {casualModeOn} onCasualToggle={handleCasualToggle} casualModeNames={game.casualModePlayers} onRename={handleRename} isClaiming={game.isClaiming} />
+    <GuestWaitingRoom {code} selfName={currentName} hostName={currentHostName} players={game.players} winsByName={game.winsByName} lastRoundWinner={game.lastRoundWinner} showStats={game.showStats} {onLeave} allowCasualMode={game.allowCasualMode} {casualModeOn} onCasualToggle={handleCasualToggle} casualModeNames={game.casualModePlayers} onRename={handleRename} isClaiming={game.isClaiming} myPick={game.suggestions.find((s) => s.playerName === currentName)?.name ?? null} onSuggest={() => { showSuggest = true }} />
   {/if}
 </main>
 

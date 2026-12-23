@@ -28,9 +28,11 @@ export function buildStartRoundPayload(
   allowCasualMode: boolean,
   startOffset: StartOffset,
   songMix: SongMix | null = null,
+  playlistName: string | null = null,
 ): StartRoundPayload {
   return {
     playlistId,
+    ...(playlistName ? { playlistName } : {}),
     clipDuration,
     startOffset,
     titleRevealDelay,

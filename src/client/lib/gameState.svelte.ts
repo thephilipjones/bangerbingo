@@ -15,6 +15,7 @@ import {
 } from './bingo.ts'
 import type { ClientTile, Tile, TitleRevealDelay } from './bingo.ts'
 import { applyPlayerEvent } from './ws.ts'
+import type { Suggestion } from './suggestions.ts'
 import { DEFAULT_CLIP_DURATION, DEFAULT_START_OFFSET, isValidClipDuration, isValidStartOffset, isValidTitleRevealDelay, isValidAudioPreset } from './hostPrefs.ts'
 
 export const WIN_LINES: number[][] = [
@@ -80,6 +81,8 @@ export function createGameState({
   let clipDuration = $state<ClipDuration>(DEFAULT_CLIP_DURATION)
   let startOffset = $state<StartOffset>(DEFAULT_START_OFFSET)
   let audioPreset = $state<AudioPreset>('minimal')
+  let playlist = $state<{ id: string; name: string | null } | null>(null)
+  let suggestions = $state<Suggestion[]>([])
   let winData = $state<WinData | null>(null)
   let isClaiming = $state(false)
   let hasAutoClaimedThisRound = false
@@ -193,6 +196,9 @@ export function createGameState({
       clipDuration = (data.clipDuration as ClipDuration | undefined) ?? DEFAULT_CLIP_DURATION
       startOffset = (data.startOffset as StartOffset | undefined) ?? DEFAULT_START_OFFSET
       audioPreset = (data.audioPreset as AudioPreset | undefined) ?? 'minimal'
+      playlist = typeof data.playlistId === 'string'
+        ? { id: data.playlistId, name: (data.playlistName as string | undefined) ?? null }
+        : null
       allowCasualMode = (data.allowCasualMode as boolean | undefined) ?? false
       catchUpToastCount = null
       catchUpToastId = null
@@ -212,6 +218,10 @@ export function createGameState({
       playbackStartedAt = 0
       effectiveDurationMs = 0
       pausedAt = 0
+    } else if (data.type === 'session:connect') {
+      suggestions = [] // the server follows up if there are any
+    } else if (data.type === 'suggestions:updated') {
+      suggestions = (data.suggestions as Suggestion[] | undefined) ?? []
     } else if (data.type === 'round-config:changed') {
       const cfg = (data.config as Record<string, unknown> | undefined) ?? {}
       if ('clipDuration' in cfg && isValidClipDuration(cfg.clipDuration)) {
@@ -348,6 +358,9 @@ export function createGameState({
     set titleRevealDelay(v: TitleRevealDelay) { roundConfig = { titleRevealDelay: v } },
     get audioPreset() { return audioPreset },
     set audioPreset(v: AudioPreset) { audioPreset = v },
+    /** What this round is drawn from; the name is null when the server never learned it. */
+    get playlist() { return playlist },
+    get suggestions() { return suggestions },
     get winData() { return winData },
     set winData(v: WinData | null) { winData = v },
     get isClaiming() { return isClaiming },

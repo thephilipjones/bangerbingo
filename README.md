@@ -12,6 +12,7 @@ A web app for running music bingo nights. The host connects their Spotify Premiu
 - **No subscription.** Clone, add your own Spotify app credentials, run it.
 - **Jackbox-style join.** Guests go to the root URL, type a name + 4–6 char room code, and they're in.
 - **Playlist-driven, not algorithmic.** Spotify killed `/recommendations` for new apps — curated playlists are the game.
+- **Players suggest, the host decides.** Between rounds each guest can suggest one playlist, from the list or a pasted Spotify link. The host sees the most-wanted first and can start one with a tap.
 
 ## Stack
 

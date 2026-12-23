@@ -193,14 +193,15 @@
     isRoundConfigOpen = true
   }
 
-  let nextRoundInFlight = false
+  let startingNextRound = $state(false)
 
-  async function handleLetItRide() {
-    if (isRoundConfigOpen || nextRoundInFlight) return
-    nextRoundInFlight = true
+  /** With a playlistId, plays that; without, more of the same. */
+  async function startNextRound(playlistId?: string) {
+    if (isRoundConfigOpen || startingNextRound) return
+    startingNextRound = true
     nextRoundError = null
     try {
-      const res = await postStartNextRound(code)
+      const res = await postStartNextRound(code, playlistId)
       if (!res.ok) {
         if (res.status === 401) {
           nextRoundError = null
@@ -217,7 +218,9 @@
           ? 'Only the host can start the next round'
           : res.status === 409
             ? "Previous round hasn't ended yet"
-            : "Couldn't start next round — try again."
+            : res.status === 422 || res.status === 502
+              ? "Couldn't play that playlist. Try another."
+              : "Couldn't start next round — try again."
         nextRoundError = msg
         clearTimeout(nextRoundErrorTimer)
         nextRoundErrorTimer = setTimeout(() => { nextRoundError = null }, 3000)
@@ -227,7 +230,7 @@
       clearTimeout(nextRoundErrorTimer)
       nextRoundErrorTimer = setTimeout(() => { nextRoundError = null }, 3000)
     } finally {
-      nextRoundInFlight = false
+      startingNextRound = false
     }
   }
 
@@ -827,7 +830,11 @@
         playersOpen={game.showPlayers}
         onPlayersClick={() => { game.showPlayers = !game.showPlayers; game.showHistory = false }}
         onHistoryClick={() => { game.showHistory = !game.showHistory; game.showPlayers = false }}
-        onLetItRide={handleLetItRide}
+        onLetItRide={() => startNextRound()}
+        onPlaySuggestion={(playlistId) => startNextRound(playlistId)}
+        starting={startingNextRound}
+        playlist={game.playlist}
+        suggestions={game.suggestions}
         onChangeItUp={handleChangeItUp}
         {nextRoundError}
       />
@@ -916,6 +923,7 @@
 
 {#if isRoundConfigOpen}
   <RoundConfigOverlay
+    suggestions={game.suggestions}
     {code}
     initialHostName={hostName}
     roundActive={game.tiles.length > 0 && game.winData === null}

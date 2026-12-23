@@ -4,9 +4,10 @@
   import { TRIVIA_FACTS, shuffle } from '../lib/trivia.ts'
   import VinylWithTonearm from './VinylWithTonearm.svelte'
   import PlayerList from './PlayerList.svelte'
+  import SuggestButton from './SuggestButton.svelte'
   import InfoTooltip from './InfoTooltip.svelte'
 
-  let { code, selfName, hostName, players, winsByName = {}, lastRoundWinner = null, showStats = false, onLeave, allowCasualMode = false, casualModeOn = false, onCasualToggle, casualModeNames = new Set(), onRename, isClaiming = false }: { code: string; selfName: string; hostName: string | null; players: string[]; winsByName?: Record<string, number>; lastRoundWinner?: string | null; showStats?: boolean; onLeave?: () => void; allowCasualMode?: boolean; casualModeOn?: boolean; onCasualToggle?: () => void; casualModeNames?: Set<string>; onRename?: (newName: string) => void; isClaiming?: boolean } = $props()
+  let { code, selfName, hostName, players, winsByName = {}, lastRoundWinner = null, showStats = false, onLeave, allowCasualMode = false, casualModeOn = false, onCasualToggle, casualModeNames = new Set(), onRename, isClaiming = false, myPick = null, onSuggest }: { code: string; selfName: string; hostName: string | null; players: string[]; winsByName?: Record<string, number>; lastRoundWinner?: string | null; showStats?: boolean; onLeave?: () => void; allowCasualMode?: boolean; casualModeOn?: boolean; onCasualToggle?: () => void; casualModeNames?: Set<string>; onRename?: (newName: string) => void; isClaiming?: boolean; myPick?: string | null; onSuggest?: () => void } = $props()
 
   // Host row is always rendered (with name or generic "Host"), so always count host as +1
   const playerCount = $derived(players.length + 1)
@@ -88,6 +89,8 @@
 
   <!-- Waiting -->
   <p class="waiting">Waiting for host to start the round…</p>
+
+  {#if onSuggest}<SuggestButton {myPick} onclick={onSuggest} />{/if}
 
   <!-- Player list -->
   <div class="players-section">

@@ -6,6 +6,7 @@
   import { createWsClient, type WsClient, type WsState } from '../lib/wsClient.ts'
   import { buildWsUrl } from '../lib/wsUrl.ts'
   import { getRooms } from '../lib/api.ts'
+  import type { Suggestion } from '../lib/suggestions.ts'
   import RoundConfigOverlay from '../components/RoundConfigOverlay.svelte'
   import VinylWithTonearm from '../components/VinylWithTonearm.svelte'
   import PlayerList from '../components/PlayerList.svelte'
@@ -73,6 +74,7 @@
 
   // ── Player presence ─────────────────────────────────────────────────────────
   let players = $state<string[]>([])
+  let suggestions = $state<Suggestion[]>([])
 
   // ── Auth degraded banner ────────────────────────────────────────────────────
   let authDegraded = $state(false)
@@ -93,9 +95,13 @@
       oldName?: string
       newName?: string
       isHost?: boolean
+      suggestions?: Suggestion[]
     }
     if (msg.type === 'session:connect') {
       players = msg.players ?? []
+      suggestions = [] // the server follows up if there are any
+    } else if (msg.type === 'suggestions:updated') {
+      suggestions = msg.suggestions ?? []
     } else if (msg.type === 'round:start') {
       onRoundStarted()
     } else if (msg.type === 'player:joined' && typeof msg.name === 'string') {
@@ -226,6 +232,7 @@
 
 {#if isConfigOpen}
   <RoundConfigOverlay
+    {suggestions}
     {code}
     initialHostName={roomHostName}
     topOffset={headerHeight > 0 ? headerHeight - 4 : undefined}

@@ -7,12 +7,16 @@
   import { onMount } from 'svelte'
   import { fade } from 'svelte/transition'
   import { cubicOut } from 'svelte/easing'
-  import { X, ArrowRight, CaretRight, Info, TreeEvergreen } from 'phosphor-svelte'
+  import { X, ArrowRight, CaretRight, Info } from 'phosphor-svelte'
   import { startRound } from '../lib/api.ts'
   import type { AudioPreset, SongMix, StartOffset, StartRoundError } from '../lib/api.ts'
   import type { TitleRevealDelay } from '../lib/bingo.ts'
   import { validateHostName, buildStartRoundPayload } from '../lib/roundConfig.ts'
   import { DEFAULT_CLIP_DURATION, DEFAULT_START_OFFSET, readHostPrefs, writeHostPrefs } from '../lib/hostPrefs.ts'
+  import PlaylistCard from './PlaylistCard.svelte'
+  import PlaylistSections from './PlaylistSections.svelte'
+  import { groupPresets, type Preset, type StoredPlaylist } from '../lib/playlists.ts'
+  import { playersFor, rankSuggestions, type Suggestion } from '../lib/suggestions.ts'
   import AdvancedSettings from './AdvancedSettings.svelte'
   import { useOverlay } from '../lib/useOverlay.svelte.ts'
   import { isMobileHost } from '../lib/isMobileHost.ts'
@@ -64,6 +68,7 @@
     initialHostName,
     roundActive = false,
     playerCount = 1,
+    suggestions = [],
     mobilePlayer = isMobileHost(),
     topOffset,
     onClose,
@@ -74,6 +79,7 @@
     initialHostName: string | null
     roundActive?: boolean
     playerCount?: number
+    suggestions?: Suggestion[]
     mobilePlayer?: boolean
     topOffset?: number
     onClose: () => void
@@ -93,14 +99,6 @@
 
   // ── Playlists (presets + search) ───────────────────────────────────────────
 
-  interface Preset {
-    name: string
-    description: string
-    playlistId: string
-    section?: string
-    season?: 'christmas'
-  }
-
   interface PlaylistResult {
     name: string
     owner: string
@@ -109,17 +107,12 @@
   }
 
   let presets = $state<Preset[]>([])
-  const christmasSeason = isChristmasSeason()
-  const presetSections = $derived.by(() => {
-    const sections: { title: string; holiday: boolean; presets: Preset[] }[] = []
-    for (const preset of presets) {
-      const holiday = christmasSeason && preset.season === 'christmas'
-      const title = holiday ? 'Holiday Picks' : (preset.section ?? 'Playlists')
-      const section = sections.find((s) => s.title === title)
-      if (section) section.presets.push(preset)
-      else sections.push({ title, holiday, presets: [preset] })
-    }
-    return sections.sort((a, b) => Number(b.holiday) - Number(a.holiday))
+  const sections = $derived.by(() => {
+    const suggested = rankSuggestions(suggestions)
+    return [
+      ...(suggested.length > 0 ? [{ title: 'Suggested by players', playlists: suggested }] : []),
+      ...groupPresets(presets, isChristmasSeason()),
+    ]
   })
   let presetsLoading = $state(false)
   let presetsError = $state('')
@@ -314,7 +307,7 @@
     if (playlistRegionEl) playlistRegionEl.scrollTop = 0
   })
 
-  function selectPreset(p: Preset) {
+  function selectPlaylist(p: StoredPlaylist) {
     selectedPlaylist = { id: p.playlistId, name: p.name }
   }
 
@@ -334,7 +327,7 @@
     if (!selectedPlaylist) return true
     const id = selectedPlaylist.id
     if (isSearching) return searchResults.some((r) => r.playlistId === id)
-    return presets.some((p) => p.playlistId === id)
+    return sections.some((s) => s.playlists.some((p) => p.playlistId === id))
   })
 
   const selectedSource = $derived(selectedPlaylist?.id ?? null)
@@ -398,6 +391,7 @@
         allowCasualMode,
         startOffset,
         mixInfo?.touched ? mixInfo.mix : null,
+        selectedPlaylist?.name ?? null,
       )
       await startRound(code, payload)
       writeHostPrefs({ clipDuration, startOffset, titleRevealDelay, audioPreset, allowCasualMode })
@@ -440,18 +434,6 @@
     loadPresets()
   })
 </script>
-
-{#snippet presetCard(preset: Preset)}
-  <button
-    class="preset-card"
-    class:selected={selectedPlaylist?.id === preset.playlistId}
-    aria-pressed={selectedPlaylist?.id === preset.playlistId}
-    onclick={() => selectPreset(preset)}
-  >
-    <span class="preset-name">{preset.name}</span>
-    <span class="preset-desc">{preset.description}</span>
-  </button>
-{/snippet}
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -546,44 +528,33 @@
             {:else}
               <div class="preset-grid">
                 {#each searchResults as result (result.playlistId)}
-                  <button
-                    class="preset-card"
-                    class:selected={selectedPlaylist?.id === result.playlistId}
-                    aria-pressed={selectedPlaylist?.id === result.playlistId}
+                  <PlaylistCard
+                    name={result.name}
+                    description="{result.owner ? `${result.owner} · ` : ''}{result.trackCount} tracks"
+                    selected={selectedPlaylist?.id === result.playlistId}
+                    players={playersFor(suggestions, result.playlistId)}
                     onclick={() => selectResult(result)}
-                  >
-                    <span class="preset-name">{result.name}</span>
-                    <span class="preset-desc">{result.owner ? `${result.owner} · ` : ''}{result.trackCount} tracks</span>
-                  </button>
+                  />
                 {/each}
               </div>
               {#if paginating}
                 <p class="status-msg status-msg-footer">Loading more…</p>
               {/if}
             {/if}
-          {:else if presetsLoading}
-            <p class="status-msg">Loading genres…</p>
-          {:else if presetsError}
-            <div class="error-msg">
-              <p>{presetsError}</p>
-              {#if spotifyDegraded}
-                <a class="reconnect-btn" href="/auth/login">Reconnect Spotify</a>
-              {/if}
-            </div>
           {:else}
-            {#each presetSections as section, i (section.title)}
-              <section class="preset-section" class:holiday={section.holiday} aria-labelledby="preset-section-{i}">
-                <h3 id="preset-section-{i}" class="section-heading">
-                  {#if section.holiday}<TreeEvergreen size={20} weight="fill" aria-hidden="true" />{/if}
-                  {section.title}
-                </h3>
-                <div class="preset-grid">
-                  {#each section.presets as preset (preset.playlistId)}
-                    {@render presetCard(preset)}
-                  {/each}
-                </div>
-              </section>
-            {/each}
+            {#if sections.length > 0}
+              <PlaylistSections {sections} selectedId={selectedPlaylist?.id ?? null} {suggestions} onSelect={selectPlaylist} />
+            {/if}
+            {#if presetsLoading}
+              <p class="status-msg">Loading genres…</p>
+            {:else if presetsError}
+              <div class="error-msg">
+                <p>{presetsError}</p>
+                {#if spotifyDegraded}
+                  <a class="reconnect-btn" href="/auth/login">Reconnect Spotify</a>
+                {/if}
+              </div>
+            {/if}
           {/if}
         </div>
       </div>
@@ -908,83 +879,12 @@
     cursor: pointer;
   }
 
-  /* Genre preset cards */
+  /* Search results */
   .preset-grid {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 0.75rem;
+    gap: 1.1rem 0.75rem;
   }
-
-  .preset-card {
-    display: flex;
-    flex-direction: column;
-    gap: 0.15rem;
-    padding: 0.5rem 0.75rem;
-    min-height: 56px;
-    background: var(--bg-2);
-    border: var(--rule-thin) solid var(--rule);
-    color: var(--fg);
-    cursor: pointer;
-    text-align: left;
-  }
-
-  .preset-card.selected {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--accent-fg);
-  }
-  .preset-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-  .preset-name {
-    font-weight: 600;
-    font-size: 0.95rem;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    word-break: break-word;
-  }
-
-  .preset-desc {
-    font-size: 0.8rem;
-    opacity: 0.8;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .preset-section + .preset-section { margin-top: 1.5rem; }
-
-  /* Pinned while its section scrolls by, so the host can tell where they are */
-  .section-heading {
-    position: sticky;
-    top: -0.25rem; /* cancels the region's padding, so no card shows above it */
-    z-index: 1;
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    margin: 0 0 0.75rem;
-    padding: 0.5rem 0 0.4rem;
-    background: var(--bg);
-    border-bottom: var(--rule-thick) solid var(--rule);
-    font-family: var(--font-display);
-    font-size: 1.15rem;
-    font-weight: 700;
-    line-height: 1.2;
-    letter-spacing: var(--track-display);
-  }
-
-  /* Christmas: red and green, only shown in season */
-  .holiday .section-heading {
-    border-bottom-color: var(--palette-signal);
-    box-shadow: 0 var(--rule-thick) 0 var(--ok);
-  }
-  .holiday .section-heading :global(svg) { color: var(--ok); }
-  .holiday .preset-card { border-left: var(--rule-heavy) solid var(--ok); }
-  .holiday .preset-card:nth-child(even) { border-left-color: var(--palette-signal); }
-  .holiday .preset-card:first-child { grid-column: 1 / -1; }
 
   /* Search input */
   .search-input {
