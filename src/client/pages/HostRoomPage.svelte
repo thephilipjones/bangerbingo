@@ -825,6 +825,7 @@
         playedTrackIds={game.playedTrackIds}
         playerCount={game.playerCount}
         {code}
+        onLeave={handleSessionEnd}
         songIndex={game.songIndex}
         historyOpen={game.showHistory}
         playersOpen={game.showPlayers}
@@ -840,8 +841,10 @@
       />
     {:else if game.tiles.length > 0}
       <GameHeader
+        role="host"
         playerCount={game.playerCount}
         {code}
+        onLeave={handleSessionEnd}
         songIndex={game.songIndex}
         historyOpen={game.showHistory}
         playersOpen={game.showPlayers}

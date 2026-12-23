@@ -1,14 +1,15 @@
 <script lang="ts">
   import { formatSongOrdinal } from '../lib/gameHeader.ts'
-  import { copyRoomCode } from '../lib/ws.ts'
-  import Logo from '../lib/components/Logo.svelte'
   import ThemeToggle from '../lib/components/ThemeToggle.svelte'
   import ViewMenu from './ViewMenu.svelte'
+  import RoomCode from './RoomCode.svelte'
   import PlaybackBar from './PlaybackBar.svelte'
 
   let {
     playerCount,
     code,
+    role,
+    onLeave,
     songIndex,
     historyOpen = false,
     playersOpen = false,
@@ -20,6 +21,8 @@
   }: {
     playerCount: number
     code: string
+    role: 'host' | 'guest'
+    onLeave?: () => void
     songIndex: number | null
     historyOpen?: boolean
     playersOpen?: boolean
@@ -29,24 +32,6 @@
     effectiveDurationMs?: number
     playbackPausedAt?: number
   } = $props()
-
-  let copied = $state(false)
-  let copyTimer: ReturnType<typeof setTimeout> | undefined
-
-  $effect(() => {
-    return () => { clearTimeout(copyTimer) }
-  })
-
-  async function handleCopyCode() {
-    try {
-      await copyRoomCode(code)
-      copied = true
-      clearTimeout(copyTimer)
-      copyTimer = setTimeout(() => { copied = false }, 1500)
-    } catch {
-      // clipboard API rejected — code is still visible for manual copy
-    }
-  }
 </script>
 
 <div class="game-header">
@@ -54,15 +39,7 @@
     {songIndex !== null ? formatSongOrdinal(songIndex) : 'History'}
   </button>
 
-  <button class="room-code" onclick={handleCopyCode}>
-    {#if copied}
-      <span class="copied-flash">Copied!</span>
-    {:else}
-      <Logo size={18} variant="mark-only" title="BangerBingo" />
-      <span class="slash" aria-hidden="true">/</span>
-      <span class="code-text">{code}</span>
-    {/if}
-  </button>
+  <RoomCode {code} {role} {onLeave} />
 
   <div class="right-cluster">
     <div class="view-cluster">
@@ -119,7 +96,6 @@
 
   @media (max-width: 380px) {
     .header-btn { padding: 6px 8px; }
-    .room-code { padding: 6px; }
   }
 
   .header-btn:hover {
@@ -134,39 +110,4 @@
   }
 
   .header-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-  .room-code {
-    background: none;
-    border: none;
-    color: var(--fg);
-    font-family: var(--font-mono);
-    font-size: 15px;
-    font-weight: 700;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    cursor: pointer;
-    padding: 6px 12px;
-    min-height: 44px;
-    min-width: 44px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-  }
-  .room-code:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-  .slash {
-    color: var(--fg-muted);
-    font-weight: 400;
-    letter-spacing: 0;
-  }
-
-  .copied-flash {
-    color: var(--accent);
-    font-family: var(--font-body);
-    font-size: 13px;
-    font-weight: 600;
-    letter-spacing: normal;
-    text-transform: none;
-  }
 </style>

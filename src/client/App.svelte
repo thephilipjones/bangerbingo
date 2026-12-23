@@ -13,6 +13,8 @@
 
   let page: Page = $state('loading')
   let prefillCode = $state('')
+  // Off after leaving: the code stays filled in, but going back in is their call.
+  let autoJoin = $state(true)
   let guestName = $state('')
   let guestRoomCode = $state('')
   let guestWs: WebSocket | null = $state(null)
@@ -43,6 +45,7 @@
 
   function handleJoinAsGuest(code?: string) {
     prefillCode = code ?? ''
+    autoJoin = true
     history.pushState(null, '', code ? `/${code}` : '/')
     page = 'join'
   }
@@ -105,6 +108,14 @@
     if (guestWs?.readyState === WebSocket.OPEN) {
       guestWs.send(JSON.stringify({ type: 'guest:leave' }))
     }
+    prefillCode = guestRoomCode
+    autoJoin = false
+    history.pushState(null, '', '/')
+    page = 'join'
+  }
+
+  function handleGuestSessionEnded() {
+    // The room is gone, so there is no code worth keeping.
     prefillCode = ''
     history.pushState(null, '', '/')
     page = 'join'
@@ -116,13 +127,13 @@
 {:else if page === 'login'}
   <LoginPage onAuthenticated={handleAuthenticated} />
 {:else if page === 'join'}
-  <JoinPage {prefillCode} onJoined={handleJoined} onHostLogin={handleHostLogin} />
+  <JoinPage {prefillCode} {autoJoin} onJoined={handleJoined} onHostLogin={handleHostLogin} />
 {:else if page === 'dashboard'}
   <DashboardPage onEnterLobby={handleEnterLobby} onJoinAsGuest={() => handleJoinAsGuest()} />
 {:else if page === 'lobby'}
   <LobbyPage code={currentRoomCode} onRoundStarted={handleRoundStarted} onBackToDashboard={handleBackToDashboard} onJoinAsGuest={handleJoinAsGuest} />
 {:else if page === 'room'}
-  <RoomPage name={guestName} code={guestRoomCode} ws={guestWs!} initialPlayers={guestPlayers} hostName={guestHostName} initialWinsByName={guestWinsByName} initialLastRoundWinner={guestLastRoundWinner} initialCasualModeNames={guestCasualModeNames} pendingMessages={guestPendingMessages} onLeave={handleGuestLeave} onSelfRename={handleGuestRename} />
+  <RoomPage name={guestName} code={guestRoomCode} ws={guestWs!} initialPlayers={guestPlayers} hostName={guestHostName} initialWinsByName={guestWinsByName} initialLastRoundWinner={guestLastRoundWinner} initialCasualModeNames={guestCasualModeNames} pendingMessages={guestPendingMessages} onLeave={handleGuestLeave} onSessionEnded={handleGuestSessionEnded} onSelfRename={handleGuestRename} />
 {:else if page === 'hostroom'}
   <HostRoomPage code={currentRoomCode} onRoundEnded={handleRoundEnded} onSessionEnded={handleSessionEnded} />
 {:else if page === 'privacy'}

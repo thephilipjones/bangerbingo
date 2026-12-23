@@ -1,14 +1,15 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte'
-  import { Link, ArrowLeft } from 'phosphor-svelte'
+  import { ArrowLeft } from 'phosphor-svelte'
   import { TRIVIA_FACTS, shuffle } from '../lib/trivia.ts'
-  import { applyPlayerEvent, copyRoomCode } from '../lib/ws.ts'
+  import { applyPlayerEvent } from '../lib/ws.ts'
   import { createWsClient, type WsClient, type WsState } from '../lib/wsClient.ts'
   import { buildWsUrl } from '../lib/wsUrl.ts'
   import { getRooms } from '../lib/api.ts'
   import type { Suggestion } from '../lib/suggestions.ts'
   import RoundConfigOverlay from '../components/RoundConfigOverlay.svelte'
   import VinylWithTonearm from '../components/VinylWithTonearm.svelte'
+  import RoomCode from '../components/RoomCode.svelte'
   import PlayerList from '../components/PlayerList.svelte'
   import Button from '../lib/components/Button.svelte'
   import ThemeToggle from '../lib/components/ThemeToggle.svelte'
@@ -30,30 +31,6 @@
   let roomHostName = $state<string | null>(null)
   let hasEverOpenedConfig = $state(false)
   let headerHeight = $state(0)
-
-  // ── Vinyl / header ──────────────────────────────────────────────────────────
-  let copied = $state(false)
-  let copiedUrl = $state(false)
-
-  async function handleCopyCode() {
-    try {
-      await copyRoomCode(code)
-      copied = true
-      setTimeout(() => (copied = false), 1500)
-    } catch {
-      // clipboard unavailable — no UI change
-    }
-  }
-
-  async function handleCopyUrl() {
-    try {
-      await navigator.clipboard.writeText(`${window.location.origin}/${code}`)
-      copiedUrl = true
-      setTimeout(() => (copiedUrl = false), 1500)
-    } catch {
-      // clipboard unavailable — no UI change
-    }
-  }
 
   // ── Trivia cycling ──────────────────────────────────────────────────────────
   let facts = $state(shuffle([...TRIVIA_FACTS]))
@@ -179,18 +156,7 @@
   <!-- Header: room code -->
   <header class="lobby-header" bind:offsetHeight={headerHeight}>
     <button class="back-btn" onclick={onBackToDashboard} aria-label="Back to session manager"><ArrowLeft size={18} aria-hidden="true" /> Sessions</button>
-    <div class="header-center">
-      <div class="room-invite">
-        Join at
-        <button class="url-copy-btn" onclick={handleCopyUrl} aria-label="Copy room URL">
-          {copiedUrl ? 'Copied!' : 'BangerBingo.net'}
-          {#if !copiedUrl}<Link size={18} aria-hidden="true" />{/if}
-        </button>
-      </div>
-      <button class="room-code" onclick={handleCopyCode} aria-label="Copy room code">
-        {copied ? 'Copied!' : code}
-      </button>
-    </div>
+    <RoomCode {code} role="host" large onLeave={onBackToDashboard} />
     <div class="header-right">
       <ThemeToggle />
     </div>
@@ -265,10 +231,10 @@
     top: 0;
     left: 0;
     right: 0;
-    display: flex;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    justify-content: space-between;
-    padding: var(--space-3) var(--space-5);
+    padding: var(--space-2) var(--space-3);
     background: var(--bg);
     border-bottom: var(--rule-thick) solid var(--rule);
     /* Story 13-10: lift above RoundConfigOverlay backdrop (z-index 100) so
@@ -283,7 +249,7 @@
     font-size: var(--fs-small);
     cursor: pointer;
     padding: var(--space-1) 0;
-    min-width: 6rem;
+    min-height: 44px;
     text-align: left;
     display: inline-flex;
     align-items: center;
@@ -294,56 +260,10 @@
   .back-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   .header-right {
-    min-width: 6rem;
     display: flex;
     justify-content: flex-end;
     align-items: center;
   }
-
-  .header-center {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 0.1rem;
-  }
-
-  .room-invite {
-    display: flex;
-    align-items: center;
-    gap: var(--space-1);
-    font-size: var(--fs-small);
-    color: var(--fg-muted);
-  }
-
-  .url-copy-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.2rem;
-    background: none;
-    border: none;
-    color: var(--fg-muted);
-    font-size: var(--fs-small);
-    cursor: pointer;
-    padding: 0;
-    font-family: inherit;
-  }
-
-  .url-copy-btn:hover { color: var(--fg); }
-
-  .room-code {
-    font-size: 2rem;
-    font-family: var(--font-mono);
-    font-weight: 700;
-    background: none;
-    border: none;
-    color: var(--fg);
-    cursor: pointer;
-    letter-spacing: 0.1em;
-    padding: 0;
-    line-height: 1;
-  }
-
-  .room-code:hover { color: var(--accent); }
 
   .disconnected-banner {
     background: var(--bg-2);
@@ -425,7 +345,7 @@
       gap: var(--space-6);
       padding: 7rem var(--space-7) var(--space-8);
     }
-    .lobby-header { padding: var(--space-4) var(--space-7); }
+    .lobby-header { padding: var(--space-3) var(--space-7); }
     .players-section,
     .fact { max-width: 30rem; }
   }

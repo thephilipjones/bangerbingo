@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte'
-  import { Link, ArrowLeft } from 'phosphor-svelte'
+  import { ArrowLeft } from 'phosphor-svelte'
   import { TRIVIA_FACTS, shuffle } from '../lib/trivia.ts'
   import VinylWithTonearm from './VinylWithTonearm.svelte'
+  import RoomCode from './RoomCode.svelte'
   import PlayerList from './PlayerList.svelte'
   import SuggestButton from './SuggestButton.svelte'
   import InfoTooltip from './InfoTooltip.svelte'
@@ -11,26 +12,6 @@
 
   // Host row is always rendered (with name or generic "Host"), so always count host as +1
   const playerCount = $derived(players.length + 1)
-
-  // ── Header copy ─────────────────────────────────────────────────────────────
-  let copied = $state(false)
-  let copiedUrl = $state(false)
-
-  async function handleCopyCode() {
-    try {
-      await navigator.clipboard.writeText(code)
-      copied = true
-      setTimeout(() => (copied = false), 1500)
-    } catch { /* unavailable */ }
-  }
-
-  async function handleCopyUrl() {
-    try {
-      await navigator.clipboard.writeText(`${window.location.origin}/${code}`)
-      copiedUrl = true
-      setTimeout(() => (copiedUrl = false), 1500)
-    } catch { /* unavailable */ }
-  }
 
   // ── Trivia cycling ─────────────────────────────────────────────────────────
   let facts = $state(shuffle([...TRIVIA_FACTS]))
@@ -66,18 +47,7 @@
     {:else}
       <div class="header-spacer"></div>
     {/if}
-    <div class="header-center">
-      <div class="room-invite">
-        Join at
-        <button class="url-copy-btn" onclick={handleCopyUrl} aria-label="Copy room URL">
-          {copiedUrl ? 'Copied!' : 'BangerBingo.net'}
-          {#if !copiedUrl}<Link size={18} aria-hidden="true" />{/if}
-        </button>
-      </div>
-      <button class="room-code" onclick={handleCopyCode} aria-label="Copy room code">
-        {copied ? 'Copied!' : code}
-      </button>
-    </div>
+    <RoomCode {code} role="guest" large {onLeave} />
     <div class="header-spacer"></div>
   </header>
 
@@ -135,10 +105,10 @@
     top: 0;
     left: 0;
     right: 0;
-    display: flex;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    justify-content: space-between;
-    padding: 12px 24px;
+    padding: 8px 12px;
     background: var(--bg);
     border-bottom: var(--rule-thick) solid var(--rule);
     z-index: 10;
@@ -151,7 +121,7 @@
     font-size: 0.875rem;
     cursor: pointer;
     padding: 0.25rem 0;
-    min-width: 5rem;
+    min-height: 44px;
     text-align: left;
     display: inline-flex;
     align-items: center;
@@ -160,56 +130,6 @@
 
   .back-btn:hover { color: var(--fg); }
   .back-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-  .header-spacer {
-    min-width: 5rem;
-  }
-
-  .header-center {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 0.1rem;
-  }
-
-  .room-invite {
-    display: flex;
-    align-items: center;
-    gap: 0.3rem;
-    font-size: 0.75rem;
-    color: var(--fg-muted);
-  }
-
-  .url-copy-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.2rem;
-    background: none;
-    border: none;
-    color: var(--fg-muted);
-    font-size: 0.75rem;
-    cursor: pointer;
-    padding: 0;
-    font-family: inherit;
-  }
-
-  .url-copy-btn:hover { color: var(--fg); }
-
-  .room-code {
-    font-size: 2rem;
-    font-family: var(--font-mono);
-    font-weight: 700;
-    background: none;
-    border: none;
-    color: var(--fg);
-    cursor: pointer;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    padding: 0;
-    line-height: 1;
-  }
-
-  .room-code:hover { color: var(--accent); }
 
   .headline {
     font-family: var(--font-display);

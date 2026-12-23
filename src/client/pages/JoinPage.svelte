@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte'
-  import { Lock } from 'phosphor-svelte'
+  import { X } from 'phosphor-svelte'
   import { connectAsGuest, sanitizeCode, validateJoin } from '../lib/ws.ts'
   import { getStoredGuestName, setStoredGuestName } from '../lib/guestName.ts'
   import Logo from '../lib/components/Logo.svelte'
@@ -8,8 +8,10 @@
   import Panel from '../lib/components/Panel.svelte'
   import ThemeToggle from '../lib/components/ThemeToggle.svelte'
 
-  let { prefillCode = '', onJoined, onHostLogin }: {
+  let { prefillCode = '', autoJoin = true, onJoined, onHostLogin }: {
     prefillCode?: string
+    /** Go straight in when the name and code are both known */
+    autoJoin?: boolean
     onJoined: (
       name: string,
       role: string,
@@ -27,20 +29,20 @@
 
   let name = $state(untrack(() => getStoredGuestName()))
   let code = $state(untrack(() => prefillCode))
-  let locked = $state(untrack(() => !!prefillCode))
   let nameError = $state('')
   let codeError = $state('')
-  const autoRejoining = untrack(() => !!(prefillCode && name))
+  const autoRejoining = untrack(() => !!(autoJoin && prefillCode && name))
   let autoRejoinFailed = $state(false)
   let connecting = $state(false)
   let nameInput: HTMLInputElement | undefined = $state()
+  let codeInput: HTMLInputElement | undefined = $state()
   let activeWs: WebSocket | undefined
   let bufferedMessages: MessageEvent[] = []
 
   onMount(() => {
-    if (prefillCode && name) {
+    if (autoRejoining) {
       handleSubmit(new Event('submit'))
-    } else {
+    } else if (!name || !code) {
       nameInput?.focus()
     }
   })
@@ -54,8 +56,12 @@
     code = ''
     codeError = ''
     nameError = ''
-    locked = false
     history.pushState(null, '', '/')
+  }
+
+  function handleClearCode() {
+    handleHome()
+    codeInput?.focus()
   }
 
   function handleCodeInput(e: Event) {
@@ -63,6 +69,9 @@
     const sanitized = sanitizeCode(input.value)
     code = sanitized
     input.value = sanitized
+    codeError = ''
+    // The address may still name the old room; a reload should not bring it back.
+    if (window.location.pathname !== '/') history.replaceState(null, '', '/')
   }
 
   function handleSubmit(e: Event) {
@@ -86,7 +95,8 @@
     // The server files the card under the trimmed name, and phone keyboards
     // often leave a trailing space.
     const guestName = name.trim()
-    activeWs = connectAsGuest(guestName, code, {
+    const roomCode = code // the field stays editable while connecting
+    activeWs = connectAsGuest(guestName, roomCode, {
       onConnect(role, players, hostName, winsByName, lastRoundWinner, casualModeNames) {
         connecting = false
         const handedOff = activeWs!
@@ -94,7 +104,7 @@
         activeWs = undefined
         bufferedMessages = []
         setStoredGuestName(guestName)
-        onJoined(guestName, role, players, hostName, winsByName, lastRoundWinner, code, handedOff, pending, casualModeNames)
+        onJoined(guestName, role, players, hostName, winsByName, lastRoundWinner, roomCode, handedOff, pending, casualModeNames)
       },
       onError(message) {
         connecting = false
@@ -149,30 +159,24 @@
         <div class="field">
           <label for="code-input" class="u-small">
             Room code
-            {#if locked}
-              <span class="lock" aria-label="locked"><Lock size={16} weight="fill" aria-hidden="true" /></span>
-            {/if}
           </label>
-          {#if locked}
+          <div class="code-row">
             <input
               id="code-input"
               type="text"
               value={code}
-              readonly
-              class="mono"
-              aria-describedby={codeError ? 'code-error' : undefined}
-            />
-          {:else}
-            <input
-              id="code-input"
-              type="text"
-              value={code}
+              bind:this={codeInput}
               oninput={handleCodeInput}
               maxlength={4}
+              autocomplete="off"
+              autocapitalize="characters"
               class="mono"
               aria-describedby={codeError ? 'code-error' : undefined}
             />
-          {/if}
+            {#if code}
+              <button class="clear-code" type="button" onclick={handleClearCode} disabled={connecting} aria-label="Clear room code"><X size={20} weight="bold" aria-hidden="true" /></button>
+            {/if}
+          </div>
           {#if codeError}
             <p class="error u-small" id="code-error">{codeError}</p>
           {/if}
@@ -264,7 +268,7 @@
     flex-direction: column;
     gap: var(--space-4);
     width: 100%;
-    min-width: 280px;
+    min-width: min(280px, calc(100vw - 2 * (var(--space-5) + var(--space-6) + var(--rule-heavy))));
   }
 
   .field {
@@ -300,18 +304,26 @@
     outline-offset: 2px;
   }
 
-  input[readonly] {
-    opacity: 0.7;
-    cursor: default;
+  .code-row { position: relative; }
+  .code-row input { padding-right: 60px; }
+
+  .clear-code {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fg-muted);
   }
+  .clear-code:hover { color: var(--fg); }
+  .clear-code:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; }
 
   .error {
     color: var(--danger);
     margin: 0;
-  }
-
-  .lock {
-    font-size: 0.75rem;
   }
 
   .footer {

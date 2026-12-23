@@ -31,6 +31,7 @@
     starting = false,
     onPlaySuggestion,
     onSuggest,
+    onLeave,
   }: {
     role: 'host' | 'guest'
     selfName: string | null
@@ -55,6 +56,7 @@
     starting?: boolean
     onPlaySuggestion?: (playlistId: string) => void
     onSuggest?: () => void
+    onLeave?: () => void
   } = $props()
 
   const isWinner = $derived(role === 'guest' && selfName !== null && selfName === winData.winnerName)
@@ -98,6 +100,8 @@
   <GameHeader
     {playerCount}
     {code}
+    {role}
+    {onLeave}
     {songIndex}
     {historyOpen}
     {playersOpen}

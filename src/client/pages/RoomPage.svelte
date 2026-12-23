@@ -17,7 +17,7 @@
   import { setStoredGuestName } from '../lib/guestName.ts'
   import { buildWsUrl } from '../lib/wsUrl.ts'
 
-  let { name, code, ws, initialPlayers = [], hostName = null, initialWinsByName = {}, initialLastRoundWinner = null, initialCasualModeNames = [], pendingMessages = [], onLeave, onSelfRename }: {
+  let { name, code, ws, initialPlayers = [], hostName = null, initialWinsByName = {}, initialLastRoundWinner = null, initialCasualModeNames = [], pendingMessages = [], onLeave, onSessionEnded, onSelfRename }: {
     name: string
     code: string
     ws: WebSocket
@@ -28,6 +28,8 @@
     initialCasualModeNames?: string[]
     pendingMessages?: MessageEvent[]
     onLeave?: () => void
+    /** The host deleted the room */
+    onSessionEnded?: () => void
     onSelfRename?: (newName: string) => void
   } = $props()
 
@@ -155,7 +157,7 @@
       game.resetRound()
     } else if (data.type === 'session:end') {
       sessionEnded = true
-      setTimeout(() => onLeave?.(), 2500)
+      setTimeout(() => onSessionEnded?.(), 2500)
     }
   }
 
@@ -240,6 +242,7 @@
       playedTrackIds={game.playedTrackIds}
       playerCount={game.playerCount}
       {code}
+      {onLeave}
       songIndex={game.songIndex}
       historyOpen={game.showHistory}
       playersOpen={game.showPlayers}
@@ -248,8 +251,10 @@
     />
   {:else if game.tiles.length > 0}
     <GameHeader
+      role="guest"
       playerCount={game.playerCount}
       {code}
+      {onLeave}
       songIndex={game.songIndex}
       historyOpen={game.showHistory}
       playersOpen={game.showPlayers}
