@@ -11,7 +11,7 @@ vi.stubEnv('PORT', '3000')
 vi.stubEnv('NODE_ENV', 'test')
 
 const { authRouter, requireAuth, signUserId } = await import('../auth.ts')
-const { authEvents } = await import('../refresh.ts')
+const { authEvents, refreshWithRetry, isHostDegraded, clearDegradedState } = await import('../refresh.ts')
 
 describe('PKCE OAuth routes', () => {
   beforeEach(() => {
@@ -157,7 +157,21 @@ describe('Popup reauth (Story 5-6)', () => {
     expect(res.status).toBe(302)
 
     const setCookieHeader = res.headers.get('set-cookie') ?? ''
-    expect(setCookieHeader).not.toContain('pkce_popup')
+    expect(setCookieHeader).not.toContain('pkce_popup=1')
+  })
+
+  it('GET /auth/login (no popup) expires a leftover pkce_popup cookie', async () => {
+    const app = new Hono()
+    app.route('/auth', authRouter)
+
+    // No Cookie header: the cookie is scoped to /auth/callback, so /auth/login never receives it
+    const res = await app.request('/auth/login')
+
+    const popupCookie = res.headers.getSetCookie().find((c) => c.startsWith('pkce_popup='))
+    expect(popupCookie).toBeDefined()
+    expect(popupCookie).toContain('pkce_popup=;')
+    expect(popupCookie).toContain('Max-Age=0')
+    expect(popupCookie).toContain('Path=/auth/callback')
   })
 
   it('GET /auth/callback in popup mode: emits auth:restored, returns close-popup HTML', async () => {
@@ -425,5 +439,157 @@ describe('/api/me endpoint', () => {
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body).toEqual({ user_id: 'me_user', display_name: 'Me User' })
+  })
+})
+
+describe('callback and the degraded (signed out) state', () => {
+  const USER = 'relogin_user'
+  const restoredSpy = vi.fn()
+
+  beforeEach(() => {
+    initDb(':memory:')
+    clearDegradedState(USER)
+    restoredSpy.mockClear()
+    authEvents.on('restored', restoredSpy)
+  })
+
+  afterEach(() => {
+    authEvents.off('restored', restoredSpy)
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  async function degradeHost() {
+    upsertHost({
+      user_id: USER,
+      display_name: 'U',
+      email: '',
+      access_token: 'tok',
+      refresh_token: 'ref',
+      token_expires_at: Date.now() + 60_000,
+    })
+    global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 400 } as Response)
+    vi.useFakeTimers()
+    const promise = refreshWithRetry(USER)
+    await vi.advanceTimersByTimeAsync(7_000)
+    await promise
+    vi.useRealTimers()
+    expect(isHostDegraded(USER)).toBe(true)
+  }
+
+  function login(cookie: string) {
+    global.fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ access_token: 'a', refresh_token: 'r', expires_in: 3600 }))
+      .mockResolvedValueOnce(Response.json({ id: USER, display_name: 'U' }))
+    const app = new Hono().route('/auth', authRouter)
+    return app.request('/auth/callback?code=c', { headers: { Cookie: cookie } })
+  }
+
+  it('full-page login of a degraded host clears the state and emits restored', async () => {
+    await degradeHost()
+    const res = await login('pkce_verifier=v')
+    expect(res.headers.get('location')).toBe('/host')
+    expect(isHostDegraded(USER)).toBe(false)
+    expect(restoredSpy).toHaveBeenCalledExactlyOnceWith(USER)
+  })
+
+  it('full-page login of a healthy host does not emit restored', async () => {
+    const res = await login('pkce_verifier=v')
+    expect(res.headers.get('location')).toBe('/host')
+    expect(restoredSpy).not.toHaveBeenCalled()
+  })
+
+  it('popup login of a healthy host still emits restored', async () => {
+    await login('pkce_verifier=v; pkce_popup=1')
+    expect(restoredSpy).toHaveBeenCalledExactlyOnceWith(USER)
+  })
+})
+
+describe('GET /auth/callback when Spotify is unreachable', () => {
+  beforeEach(() => {
+    initDb(':memory:')
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function callback() {
+    const app = new Hono().route('/auth', authRouter)
+    return app.request('/auth/callback?code=c', { headers: { Cookie: 'pkce_verifier=v' } })
+  }
+
+  it('token exchange failing redirects to token_exchange_failed', async () => {
+    global.fetch = vi.fn().mockRejectedValue(new TypeError('fetch failed'))
+    const res = await callback()
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/login?error=token_exchange_failed')
+  })
+
+  it('profile fetch timing out redirects to me_fetch_failed', async () => {
+    global.fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ access_token: 'a', refresh_token: 'r', expires_in: 3600 }))
+      .mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'))
+    const res = await callback()
+    expect(res.status).toBe(302)
+    expect(res.headers.get('location')).toBe('/login?error=me_fetch_failed')
+  })
+})
+
+describe('GET /auth/token expiry', () => {
+  const USER = 'expiry_user'
+
+  beforeEach(() => {
+    initDb(':memory:')
+    clearDegradedState(USER)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  function seed(access_token: string, token_expires_at: number) {
+    upsertHost({ user_id: USER, display_name: 'U', email: '', access_token, refresh_token: 'ref', token_expires_at })
+  }
+
+  function getToken() {
+    const app = new Hono().route('/auth', authRouter)
+    return app.request('/auth/token', { headers: { Cookie: `session=${signUserId(USER)}` } })
+  }
+
+  it('returns a still-valid token without contacting Spotify', async () => {
+    seed('valid', Date.now() + 3600_000)
+    global.fetch = vi.fn()
+    const res = await getToken()
+    expect(await res.json()).toEqual({ accessToken: 'valid' })
+    expect(global.fetch).not.toHaveBeenCalled()
+  })
+
+  it('refreshes an expired token and returns the new one', async () => {
+    seed('dead', Date.now() - 1000)
+    global.fetch = vi.fn().mockResolvedValue(Response.json({ access_token: 'new', expires_in: 3600 }))
+    const res = await getToken()
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ accessToken: 'new' })
+  })
+
+  it('503 when the refresh fails', async () => {
+    seed('dead', Date.now() - 1000)
+    global.fetch = vi.fn().mockRejectedValue(new TypeError('fetch failed'))
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.useFakeTimers()
+    const pending = getToken()
+    await vi.advanceTimersByTimeAsync(7_000)
+    const res = await pending
+    expect(res.status).toBe(503)
+    expect(await res.json()).toEqual({ error: 'Could not refresh the Spotify session' })
+  })
+
+  it('403 when Spotify is not connected', async () => {
+    seed('', 0)
+    const res = await getToken()
+    expect(res.status).toBe(403)
+    expect(await res.json()).toEqual({ error: 'Spotify not connected' })
   })
 })

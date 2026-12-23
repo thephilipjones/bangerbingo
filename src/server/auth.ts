@@ -105,6 +105,9 @@ authRouter.get('/login', (ctx) => {
       maxAge: 300,
       secure: config.isProduction,
     })
+  } else {
+    // Left over from an abandoned popup, it would turn this login into a popup one.
+    deleteCookie(ctx, 'pkce_popup', { path: '/auth/callback' })
   }
 
   const params = new URLSearchParams({
@@ -143,9 +146,9 @@ authRouter.get('/callback', async (ctx) => {
       client_id: config.spotifyClientId,
       code_verifier: codeVerifier,
     }),
-  })
+  }).catch(() => null)
 
-  if (!tokenRes.ok) {
+  if (!tokenRes?.ok) {
     return ctx.redirect('/login?error=token_exchange_failed')
   }
 
@@ -159,9 +162,9 @@ authRouter.get('/callback', async (ctx) => {
   // Fetch user identity
   const meRes = await spotifyFetch('https://api.spotify.com/v1/me', {
     headers: { Authorization: `Bearer ${tokens.access_token}` },
-  })
+  }).catch(() => null)
 
-  if (!meRes.ok) {
+  if (!meRes?.ok) {
     return ctx.redirect('/login?error=me_fetch_failed')
   }
 
@@ -197,10 +200,14 @@ authRouter.get('/callback', async (ctx) => {
   })
 
   const isPopup = getCookie(ctx, 'pkce_popup') === '1'
+  const wasDegraded = isHostDegraded(me.id)
+  clearDegradedState(me.id)
+  // 'restored' makes a host page rebuild its player, cutting off any music,
+  // so a routine login of a healthy host must not send it.
+  if (isPopup || wasDegraded) authEvents.emit('restored', me.id)
+
   if (isPopup) {
     deleteCookie(ctx, 'pkce_popup', { path: '/auth/callback' })
-    clearDegradedState(me.id)
-    authEvents.emit('restored', me.id)
     return ctx.html('<html><body><script>window.close()</script></body></html>')
   }
 
@@ -219,7 +226,9 @@ authRouter.post('/logout', (ctx) => {
 })
 
 // GET /auth/token
-authRouter.get('/token', requireAuth, (ctx) => {
+authRouter.get('/token', requireAuth, async (ctx) => {
   if (!ctx.var.host.access_token) return ctx.json({ error: 'Spotify not connected' }, 403)
-  return ctx.json({ accessToken: ctx.var.host.access_token })
+  const host = await withFreshToken(ctx.var.host)
+  if (!host) return ctx.json({ error: 'Could not refresh the Spotify session' }, 503)
+  return ctx.json({ accessToken: host.access_token })
 })
